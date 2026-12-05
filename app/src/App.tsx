@@ -1,0 +1,863 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Chess, type Square } from "chess.js";
+import { ChessBoard, type BoardCell } from "./components/ChessBoard";
+import { CoachPanel } from "./components/CoachPanel";
+import { EvalBar } from "./components/EvalBar";
+import { GameImport } from "./components/GameImport";
+import { Gate } from "./components/Gate";
+import { MovesList } from "./components/MovesList";
+import { MoveStrip, type MovePairRow } from "./components/MoveStrip";
+import { QueenPanel } from "./components/QueenPanel";
+import { buildLocalCoachReport } from "./lib/chessCoach";
+import { DEMO_SCENARIOS } from "./lib/gameImport";
+import {
+  LEGACY_MODAL_ENDPOINT,
+  fetchGroundedCoaching,
+  probeQueenBridge,
+  queryQueenNative,
+  sendWakeSignal,
+  subscribeBridgeRelay,
+  subscribeStatusRelay,
+} from "./lib/queenBridge";
+import { analyzePosition, computeBotMove } from "./lib/stockfish";
+import type {
+  BridgeCapabilities,
+  CoachApiSettings,
+  CoachReport,
+  EngineAnalysisResult,
+  ImportedGame,
+  MoveLabel,
+  PvLine,
+} from "./lib/types";
+
+const START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+
+interface TimelineState {
+  startFen: string;
+  ucis: string[];
+  cursor: number;
+  reviewLabel: string | null;
+  loadedGameId: string | null;
+}
+
+interface ReplayedPosition {
+  game: Chess;
+  fen: string;
+  prevFen: string | null;
+  lastMoveUci: string | null;
+  lastMove: { from: Square; to: Square } | null;
+  historyFens: string[];
+  allSan: string[];
+  board: (BoardCell | null)[][];
+}
+
+function replayTimeline(tl: TimelineState): ReplayedPosition {
+  const g = new Chess(tl.startFen);
+  const allSan: string[] = [];
+  const fens: string[] = [g.fen()];
+  let lastMove: { from: Square; to: Square } | null = null;
+  let lastMoveUci: string | null = null;
+
+  // Replay all moves to compute full SAN list, while snapshotting at cursor
+  const full = new Chess(tl.startFen);
+  for (const u of tl.ucis) {
+    try {
+      const m = full.move({
+        from: u.slice(0, 2) as Square,
+        to: u.slice(2, 4) as Square,
+        promotion: u.length > 4 ? u[4] : "q",
+      });
+      if (m) allSan.push(m.san);
+      else break;
+    } catch {
+      break;
+    }
+  }
+
+  const clampedCursor = Math.max(0, Math.min(tl.cursor, tl.ucis.length));
+  for (let i = 0; i < clampedCursor; i++) {
+    const u = tl.ucis[i];
+    try {
+      const m = g.move({
+        from: u.slice(0, 2) as Square,
+        to: u.slice(2, 4) as Square,
+        promotion: u.length > 4 ? u[4] : "q",
+      });
+      if (!m) break;
+      lastMove = { from: m.from, to: m.to };
+      lastMoveUci = u;
+      fens.push(g.fen());
+    } catch {
+      break;
+    }
+  }
+
+  const fen = g.fen();
+  const prevFen = fens.length >= 2 ? fens[fens.length - 2] : null;
+  const historyFens = fens.slice(0, -1); // chronological prior FENs excluding current FEN
+
+  return {
+    game: g,
+    fen,
+    prevFen,
+    lastMoveUci,
+    lastMove,
+    historyFens,
+    allSan,
+    board: g.board() as (BoardCell | null)[][],
+  };
+}
+
+function topEvalWhite(fen: string, res: EngineAnalysisResult | undefined): { cp: number | null; mate: number | null } {
+  if (!res || res.pvs.length === 0) return { cp: null, mate: null };
+  const turn = fen.split(" ")[1];
+  const top = res.pvs[0];
+  return {
+    cp: turn === "w" ? top.cp : -top.cp,
+    mate: top.mate === null ? null : turn === "w" ? top.mate : -top.mate,
+  };
+}
+
+export function App() {
+  const [timeline, setTimeline] = useState<TimelineState>({
+    startFen: START_FEN,
+    ucis: [],
+    cursor: 0,
+    reviewLabel: null,
+    loadedGameId: null,
+  });
+
+  const pos = useMemo(() => replayTimeline(timeline), [timeline]);
+
+  const [selected, setSelected] = useState<Square | null>(null);
+  const [orientation, setOrientation] = useState<"white" | "black">("white");
+  const [fenInput, setFenInput] = useState("");
+  const [fenError, setFenError] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<"ai" | "moves" | "games" | "queen">("ai");
+  const [hoverMoveUci, setHoverMoveUci] = useState<string | null>(null);
+
+  // Mode & engine state
+  const [mode, setMode] = useState<"pvp" | "bot">("pvp");
+  const [botElo, setBotElo] = useState(1200);
+  const [arrowsOn, setArrowsOn] = useState(true);
+  const [queenLiveEnabled, setQueenLiveEnabled] = useState(true);
+  const [engineState, setEngineState] = useState<"off" | "boot" | "thinking" | "ready">("off");
+  const [botThinking, setBotThinking] = useState(false);
+
+  const [pvs, setPvs] = useState<PvLine[]>([]);
+  const [depth, setDepth] = useState(0);
+  const [cpWhite, setCpWhite] = useState<number | null>(null);
+  const [mateWhite, setMateWhite] = useState<number | null>(null);
+  const [coachReport, setCoachReport] = useState<CoachReport | null>(null);
+  const [plyBadges, setPlyBadges] = useState<Map<number, { label: MoveLabel; tone: string }>>(new Map());
+
+  // Caches
+  const evalCacheRef = useRef<Map<string, EngineAnalysisResult>>(new Map());
+  const queenReportCacheRef = useRef<Map<string, CoachReport>>(new Map());
+  const engineBrokenRef = useRef(false);
+
+  // Queen bridge discovery & verification
+  const [relay, setRelay] = useState<{ url: string | null; live: boolean }>({ url: null, live: false });
+  const [customEndpoint, setCustomEndpoint] = useState(() => localStorage.getItem("queen-endpoint") ?? "");
+  const effectiveEndpoint = customEndpoint.trim() || relay.url || LEGACY_MODAL_ENDPOINT;
+  const endpointRef = useRef(effectiveEndpoint);
+  endpointRef.current = effectiveEndpoint;
+
+  const [capabilities, setCapabilities] = useState<BridgeCapabilities | null>(null);
+  const [queenChecking, setQueenChecking] = useState(false);
+  const [queenThinking, setQueenThinking] = useState(false);
+  const [queenError, setQueenError] = useState<string | null>(null);
+  const [queenStatus, setQueenStatus] = useState("");
+  const [queenStatusAt, setQueenStatusAt] = useState(0);
+
+  const verifiedEndpointRef = useRef<string | null>(null);
+  const blacklistRef = useRef<Set<string>>(new Set());
+  const pingFailsRef = useRef(0);
+
+  // Optional browser synthesizer settings (stored only in localStorage)
+  const [browserApi, setBrowserApi] = useState<CoachApiSettings>(() => ({
+    apiUrl: localStorage.getItem("queen-coach-api-url") ?? "",
+    apiKey: localStorage.getItem("queen-coach-api-key") ?? "",
+    model: localStorage.getItem("queen-coach-api-model") ?? "gpt-4o-mini",
+  }));
+
+  const updateBrowserApi = useCallback((next: CoachApiSettings) => {
+    setBrowserApi(next);
+    localStorage.setItem("queen-coach-api-url", next.apiUrl);
+    localStorage.setItem("queen-coach-api-key", next.apiKey);
+    localStorage.setItem("queen-coach-api-model", next.model);
+  }, []);
+
+  // Auto-wake & subscribe to ntfy relays
+  useEffect(() => {
+    sendWakeSignal();
+    const unsubBridge = subscribeBridgeRelay((state) => {
+      if (state.url && blacklistRef.current.has(state.url)) {
+        setRelay({ ...state, url: null });
+        return;
+      }
+      setRelay(state);
+    });
+    const unsubStatus = subscribeStatusRelay((msg) => {
+      setQueenStatus(msg);
+      setQueenStatusAt(Date.now());
+    });
+    return () => {
+      unsubBridge();
+      unsubStatus();
+    };
+  }, []);
+
+  // Verify discovered/custom Queen endpoint with live probe
+  useEffect(() => {
+    const ep = effectiveEndpoint.trim();
+    if (!ep || ep === LEGACY_MODAL_ENDPOINT) {
+      verifiedEndpointRef.current = ep || null;
+      setCapabilities(null);
+      setQueenChecking(false);
+      return;
+    }
+    if (verifiedEndpointRef.current === ep) return;
+    verifiedEndpointRef.current = ep;
+
+    let cancelled = false;
+    setCapabilities(null);
+    setQueenChecking(true);
+
+    (async () => {
+      let result: BridgeCapabilities | null = null;
+      for (let attempt = 0; attempt < 3 && !cancelled; attempt++) {
+        result = await probeQueenBridge(ep);
+        if (result.ok) break;
+        if (!cancelled) await new Promise((r) => setTimeout(r, attempt === 0 ? 4000 : 9000));
+      }
+      if (cancelled) return;
+      setQueenChecking(false);
+      if (result?.ok) {
+        setCapabilities(result);
+      } else {
+        setCapabilities(null);
+        blacklistRef.current.add(ep);
+        verifiedEndpointRef.current = null;
+        setRelay((prev) => (prev.url === ep ? { ...prev, url: null } : prev));
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [effectiveEndpoint]);
+
+  // Keep Colab bridge warm while verified
+  useEffect(() => {
+    if (!capabilities?.ok) return;
+    const nudge = () => {
+      queryQueenNative(endpointRef.current, START_FEN, {
+        prompt: "Reply with the single word: ready",
+        maxTokens: 4,
+        timeoutMs: 12000,
+      }).catch(() => {});
+    };
+    const timer = setInterval(nudge, 150000);
+    return () => clearInterval(timer);
+  }, [capabilities?.ok]);
+
+  // Periodic health check on relay URL
+  useEffect(() => {
+    const timer = setInterval(() => {
+      if (!relay.url) {
+        pingFailsRef.current = 0;
+        return;
+      }
+      const target = relay.url;
+      fetch(`${target}/ping`, { mode: "cors" })
+        .then((res) => {
+          if (res.ok) pingFailsRef.current = 0;
+          else if (++pingFailsRef.current >= 2) {
+            blacklistRef.current.add(target);
+            verifiedEndpointRef.current = null;
+            setCapabilities(null);
+            setRelay((prev) => ({ ...prev, url: null }));
+          }
+        })
+        .catch(() => {
+          if (++pingFailsRef.current >= 2) {
+            blacklistRef.current.add(target);
+            verifiedEndpointRef.current = null;
+            setCapabilities(null);
+            setRelay((prev) => ({ ...prev, url: null }));
+          }
+        });
+    }, 30000);
+    return () => clearInterval(timer);
+  }, [relay.url]);
+
+  // Core analysis effect: Stockfish MultiPV -> Instant 3-Section Grounded Coach -> Single Queen 4B Enrichment
+  useEffect(() => {
+    if (engineBrokenRef.current) return;
+    let cancelled = false;
+    const queenAbort = new AbortController();
+
+    const run = async () => {
+      try {
+        setEngineState((s) => (s === "off" ? "boot" : "thinking"));
+
+        // If we jumped directly to a position with a previous FEN not yet evaluated (e.g. Demo load),
+        // quickly evaluate prevFen so move verdict & eval swing are 100% accurate!
+        let prevRes = pos.prevFen ? evalCacheRef.current.get(pos.prevFen) : undefined;
+        if (pos.prevFen && !prevRes) {
+          prevRes = await analyzePosition(pos.prevFen, 420, 3);
+          if (cancelled) return;
+          evalCacheRef.current.set(pos.prevFen, prevRes);
+        }
+
+        let currRes = evalCacheRef.current.get(pos.fen);
+        if (!currRes) {
+          currRes = await analyzePosition(pos.fen, 900, 3);
+          if (cancelled) return;
+          evalCacheRef.current.set(pos.fen, currRes);
+        }
+
+        setEngineState("ready");
+        setDepth(currRes.depth);
+        setPvs(currRes.pvs);
+
+        const currEval = topEvalWhite(pos.fen, currRes);
+        setCpWhite(currEval.cp);
+        setMateWhite(currEval.mate);
+
+        const prevEval = pos.prevFen ? topEvalWhite(pos.prevFen, prevRes) : { cp: null, mate: null };
+        const prevBestUci = prevRes?.pvs[0]?.move ?? null;
+        const secondBestMoverCp = prevRes?.pvs[1]?.cp ?? null;
+
+        // 1) Instant grounded 3-section coaching report (0ms wait!)
+        const cacheKey = `${pos.fen}|${pos.lastMoveUci ?? ""}`;
+        const cachedQueenReport = queenReportCacheRef.current.get(cacheKey);
+
+        const instantReport =
+          cachedQueenReport ??
+          buildLocalCoachReport({
+            fen: pos.fen,
+            pvs: currRes.pvs,
+            prevFen: pos.prevFen,
+            lastMoveUci: pos.lastMoveUci,
+            prevEvalCpWhite: prevEval.cp,
+            currEvalCpWhite: currEval.cp,
+            currMateWhite: currEval.mate,
+            prevBestUci,
+            secondBestMoverCp,
+          });
+
+        setCoachReport(instantReport);
+
+        // Save classification badge for MoveStrip / MovesList
+        if (timeline.cursor > 0 && instantReport.game_state.classification) {
+          const cls = instantReport.game_state.classification;
+          setPlyBadges((prev) => {
+            const next = new Map(prev);
+            next.set(timeline.cursor, { label: cls.label, tone: cls.tone });
+            return next;
+          });
+        }
+
+        // 2) Single debounced Queen 4B enrichment (no 3x prefetch flood, no custom prompt poisoning!)
+        setQueenError(null);
+        if (!cachedQueenReport && capabilities?.ok && queenLiveEnabled) {
+          await new Promise((r) => setTimeout(r, 220));
+          if (cancelled) return;
+          setQueenThinking(true);
+          const enriched = await fetchGroundedCoaching({
+            endpoint: endpointRef.current,
+            hasCoachEndpoint: capabilities.hasCoach,
+            fen: pos.fen,
+            history: pos.historyFens,
+            pvs: currRes.pvs,
+            prevFen: pos.prevFen,
+            lastMoveUci: pos.lastMoveUci,
+            prevEvalCpWhite: prevEval.cp,
+            currEvalCpWhite: currEval.cp,
+            currMateWhite: currEval.mate,
+            prevBestUci,
+            secondBestMoverCp,
+            browserApiSettings: browserApi,
+            signal: queenAbort.signal,
+          });
+          if (cancelled) return;
+          setQueenThinking(false);
+          if (enriched.ok && enriched.report) {
+            if (queenReportCacheRef.current.size > 60) {
+              const firstKey = queenReportCacheRef.current.keys().next().value;
+              if (firstKey !== undefined) queenReportCacheRef.current.delete(firstKey);
+            }
+            queenReportCacheRef.current.set(cacheKey, enriched.report);
+            setCoachReport(enriched.report);
+          } else if (enriched.error && enriched.error !== "aborted") {
+            setQueenError(enriched.error);
+          }
+        } else {
+          setQueenThinking(false);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          console.error("Analysis failed:", err);
+          engineBrokenRef.current = true;
+          setEngineState("off");
+          setQueenThinking(false);
+        }
+      }
+    };
+
+    run();
+    return () => {
+      cancelled = true;
+      queenAbort.abort();
+      setQueenThinking(false);
+    };
+  }, [pos.fen, pos.prevFen, pos.lastMoveUci, timeline.cursor, capabilities?.ok, capabilities?.hasCoach, queenLiveEnabled, browserApi]);
+
+  // Stockfish Bot reply when in bot mode
+  useEffect(() => {
+    const isOver = pos.game.isGameOver();
+    if (
+      mode !== "bot" ||
+      timeline.cursor < timeline.ucis.length ||
+      isOver ||
+      pos.game.turn() !== "b"
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    setBotThinking(true);
+    const timer = setTimeout(() => {
+      computeBotMove(pos.fen, botElo)
+        .then((bestUci) => {
+          if (cancelled || !bestUci || bestUci === "(none)" || bestUci.length < 4) return;
+          playUci(bestUci);
+        })
+        .catch((e) => console.error("Bot move failed:", e))
+        .finally(() => {
+          if (!cancelled) setBotThinking(false);
+        });
+    }, 380);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      setBotThinking(false);
+    };
+  }, [pos.fen, mode, botElo, timeline.cursor, timeline.ucis.length]);
+
+  const playUci = useCallback(
+    (uci: string): boolean => {
+      if (!uci || uci.length < 4) return false;
+      const probe = new Chess(pos.fen);
+      try {
+        const mv = probe.move({
+          from: uci.slice(0, 2) as Square,
+          to: uci.slice(2, 4) as Square,
+          promotion: uci.length > 4 ? uci[4] : "q",
+        });
+        if (!mv) return false;
+      } catch {
+        return false;
+      }
+      setSelected(null);
+      setHoverMoveUci(null);
+      setTimeline((prev) => {
+        const nextUcis = [...prev.ucis.slice(0, prev.cursor), uci];
+        return {
+          ...prev,
+          ucis: nextUcis,
+          cursor: nextUcis.length,
+        };
+      });
+      return true;
+    },
+    [pos.fen]
+  );
+
+  const onSquareClick = useCallback(
+    (sq: Square) => {
+      const piece = pos.game.get(sq);
+      if (selected) {
+        const legal = pos.game.moves({ square: selected, verbose: true });
+        const match = legal.find((m) => m.to === sq);
+        if (match) {
+          const uci = `${selected}${sq}${match.promotion ? "q" : ""}`;
+          playUci(uci);
+          return;
+        }
+      }
+      if (piece && piece.color === pos.game.turn()) {
+        setSelected(selected === sq ? null : sq);
+      } else {
+        setSelected(null);
+      }
+    },
+    [pos.game, selected, playUci]
+  );
+
+  const legalTargets = useMemo(() => {
+    if (!selected) return [];
+    return pos.game.moves({ square: selected, verbose: true }).map((m) => m.to);
+  }, [pos.game, selected]);
+
+  const checkSquare = useMemo<Square | null>(() => {
+    if (!pos.game.isCheck()) return null;
+    for (const row of pos.board) {
+      for (const cell of row) {
+        if (cell && cell.type === "k" && cell.color === pos.game.turn()) return cell.square;
+      }
+    }
+    return null;
+  }, [pos.game, pos.board]);
+
+  const handleUndo = useCallback(() => {
+    setSelected(null);
+    setTimeline((prev) => {
+      if (prev.cursor <= 0) return prev;
+      if (prev.reviewLabel) {
+        return { ...prev, cursor: prev.cursor - 1 };
+      }
+      const nextUcis = prev.ucis.slice(0, prev.cursor - 1);
+      return { ...prev, ucis: nextUcis, cursor: nextUcis.length };
+    });
+  }, []);
+
+  const handlePrev = useCallback(() => {
+    setSelected(null);
+    setTimeline((prev) => (prev.cursor > 0 ? { ...prev, cursor: prev.cursor - 1 } : prev));
+  }, []);
+
+  const handleNext = useCallback(() => {
+    setSelected(null);
+    setTimeline((prev) =>
+      prev.cursor < prev.ucis.length ? { ...prev, cursor: prev.cursor + 1 } : prev
+    );
+  }, []);
+
+  const handleJump = useCallback((ply: number) => {
+    setSelected(null);
+    setTimeline((prev) => ({
+      ...prev,
+      cursor: Math.max(0, Math.min(ply, prev.ucis.length)),
+    }));
+  }, []);
+
+  // Keyboard arrow navigation
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA") return;
+      if (e.key === "ArrowLeft") handlePrev();
+      else if (e.key === "ArrowRight") handleNext();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [handlePrev, handleNext]);
+
+  const handleReset = useCallback(() => {
+    setSelected(null);
+    setFenError(null);
+    setFenInput("");
+    setPlyBadges(new Map());
+    setTimeline({
+      startFen: START_FEN,
+      ucis: [],
+      cursor: 0,
+      reviewLabel: null,
+      loadedGameId: null,
+    });
+  }, []);
+
+  const handleLoadFen = useCallback(() => {
+    const trimmed = fenInput.trim();
+    if (!trimmed) return;
+    try {
+      const check = new Chess(trimmed);
+      setFenError(null);
+      setSelected(null);
+      setPlyBadges(new Map());
+      setTimeline({
+        startFen: check.fen(),
+        ucis: [],
+        cursor: 0,
+        reviewLabel: null,
+        loadedGameId: null,
+      });
+    } catch {
+      setFenError("Invalid FEN string");
+    }
+  }, [fenInput]);
+
+  const handleLoadGame = useCallback((game: ImportedGame) => {
+    try {
+      const parsed = new Chess();
+      parsed.loadPgn(game.pgn.trim());
+      const verbose = parsed.history({ verbose: true });
+      const ucis = verbose.map((m) => `${m.from}${m.to}${m.promotion ?? ""}`);
+      if (ucis.length === 0) return;
+      setSelected(null);
+      setFenError(null);
+      setPlyBadges(new Map());
+      setTimeline({
+        startFen: START_FEN,
+        ucis,
+        cursor: ucis.length,
+        reviewLabel: game.label,
+        loadedGameId: game.id,
+      });
+      setActiveTab("ai");
+    } catch {
+      // ignore invalid pgn
+    }
+  }, []);
+
+  const pairs = useMemo<MovePairRow[]>(() => {
+    const out: MovePairRow[] = [];
+    for (let i = 0; i < pos.allSan.length; i += 2) {
+      const wPly = i + 1;
+      const bPly = i + 2;
+      const wBadge = plyBadges.get(wPly);
+      const bBadge = plyBadges.get(bPly);
+      out.push({
+        n: i / 2 + 1,
+        w: { ply: wPly, san: pos.allSan[i], label: wBadge?.label, tone: wBadge?.tone },
+        b: pos.allSan[i + 1]
+          ? { ply: bPly, san: pos.allSan[i + 1], label: bBadge?.label, tone: bBadge?.tone }
+          : undefined,
+      });
+    }
+    return out;
+  }, [pos.allSan, plyBadges]);
+
+  const statusText = pos.game.isCheckmate()
+    ? `Checkmate — ${pos.game.turn() === "w" ? "Black" : "White"} wins`
+    : pos.game.isStalemate()
+      ? "Stalemate — draw"
+      : pos.game.isDraw()
+        ? "Draw"
+        : pos.game.isCheck()
+          ? `${pos.game.turn() === "w" ? "White" : "Black"} to move — check!`
+          : `${pos.game.turn() === "w" ? "White" : "Black"} to move`;
+
+  const statusClass = pos.game.isCheckmate()
+    ? "status-pill mate"
+    : pos.game.isCheck()
+      ? "status-pill check"
+      : "status-pill";
+
+  return (
+    <Gate>
+      <div className="app-shell">
+        <div className="app-container">
+          <header className="app-header">
+            <div className="app-brand">
+              <h1>
+                <span className="gate-crown" aria-hidden="true">
+                  ♛
+                </span>
+                Queen Board
+              </h1>
+            </div>
+            <span className="app-model-tag">princeton-nlp/queen_pawn-8 · Grounded Coach</span>
+          </header>
+
+          <div className="workspace-grid">
+            {/* LEFT COLUMN: Move Strip + Board */}
+            <div className="left-column">
+              <MoveStrip
+                pairs={pairs}
+                currentPly={timeline.cursor}
+                onPrev={handlePrev}
+                onNext={handleNext}
+                onJump={handleJump}
+                canPrev={timeline.cursor > 0}
+                canNext={timeline.cursor < timeline.ucis.length}
+              />
+
+              {timeline.reviewLabel && (
+                <div className="review-banner">
+                  Loaded: <strong>{timeline.reviewLabel}</strong> — use ◀ ▶ or click any move to
+                  inspect every ply.
+                </div>
+              )}
+
+              <section className="panel" aria-label="Chess board">
+                <div className="panel-header">
+                  <h2 className="panel-title">Board</h2>
+                  <span className={statusClass}>{statusText}</span>
+                </div>
+
+                <div className="board-stage">
+                  <EvalBar cpWhite={cpWhite} mateWhite={mateWhite} />
+                  <ChessBoard
+                    board={pos.board}
+                    orientation={orientation}
+                    selected={selected}
+                    legalTargets={legalTargets}
+                    lastMove={pos.lastMove}
+                    checkSquare={checkSquare}
+                    pvs={pvs}
+                    arrowsOn={arrowsOn}
+                    hoverMoveUci={hoverMoveUci}
+                    onSquareClick={onSquareClick}
+                  />
+                </div>
+
+                <div className="board-toolbar">
+                  <div className="toolbar-group">
+                    <button
+                      id="undo-btn"
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={handleUndo}
+                      disabled={timeline.cursor === 0}
+                    >
+                      Undo
+                    </button>
+                    <button
+                      id="flip-btn"
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => setOrientation((o) => (o === "white" ? "black" : "white"))}
+                    >
+                      Flip board
+                    </button>
+                    <button id="new-game-btn" type="button" className="btn btn-sm" onClick={handleReset}>
+                      New game
+                    </button>
+                  </div>
+                  <div className="toolbar-group">
+                    <button
+                      id="demo-ke7-btn"
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => handleLoadGame(DEMO_SCENARIOS[0])}
+                      title="Load 1.e4 e5 2.Nf3 Ke7 blunder scenario"
+                    >
+                      Demo: 2…Ke7
+                    </button>
+                  </div>
+                </div>
+
+                <div className="fen-bar">
+                  <label className="fen-label" htmlFor="fen-input">
+                    Load FEN
+                  </label>
+                  <div className="fen-row">
+                    <input
+                      id="fen-input"
+                      type="text"
+                      className="input input-mono"
+                      placeholder={START_FEN}
+                      value={fenInput}
+                      onChange={(e) => setFenInput(e.target.value)}
+                      onKeyDown={(e) => e.key === "Enter" && handleLoadFen()}
+                    />
+                    <button
+                      id="load-fen-btn"
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={!fenInput.trim()}
+                      onClick={handleLoadFen}
+                    >
+                      Load
+                    </button>
+                  </div>
+                  {fenError && <p className="text-error">{fenError}</p>}
+                  <p className="fen-current">{pos.fen}</p>
+                </div>
+              </section>
+            </div>
+
+            {/* RIGHT COLUMN: Tabs + Active Panel */}
+            <aside className="right-column">
+              <div className="tabs-bar" role="tablist">
+                {(
+                  [
+                    { id: "ai", label: "Coach" },
+                    { id: "moves", label: "Moves" },
+                    { id: "games", label: "Games" },
+                    { id: "queen", label: "Queen" },
+                  ] as const
+                ).map((t) => (
+                  <button
+                    key={t.id}
+                    role="tab"
+                    aria-selected={activeTab === t.id}
+                    type="button"
+                    className={`tab-btn ${activeTab === t.id ? "active" : ""}`}
+                    onClick={() => setActiveTab(t.id)}
+                  >
+                    {t.label}
+                  </button>
+                ))}
+              </div>
+
+              {activeTab === "ai" && (
+                <CoachPanel
+                  report={coachReport}
+                  cpWhite={cpWhite}
+                  mateWhite={mateWhite}
+                  depth={depth}
+                  engineState={engineState}
+                  botThinking={botThinking}
+                  mode={mode}
+                  setMode={setMode}
+                  botElo={botElo}
+                  setBotElo={setBotElo}
+                  arrowsOn={arrowsOn}
+                  setArrowsOn={setArrowsOn}
+                  queenLiveEnabled={queenLiveEnabled}
+                  setQueenLiveEnabled={setQueenLiveEnabled}
+                  queenOnline={Boolean(capabilities?.ok)}
+                  queenChecking={queenChecking}
+                  queenThinking={queenThinking}
+                  queenError={queenError}
+                  queenStatus={queenStatus}
+                  queenStatusFresh={Date.now() - queenStatusAt < 300000}
+                  onWakeQueen={() => {
+                    sendWakeSignal();
+                  }}
+                  onPlayUci={playUci}
+                  onHoverMove={setHoverMoveUci}
+                />
+              )}
+
+              {activeTab === "moves" && (
+                <MovesList pairs={pairs} currentPly={timeline.cursor} onJump={handleJump} />
+              )}
+
+              {activeTab === "games" && (
+                <GameImport onLoad={handleLoadGame} loadedId={timeline.loadedGameId} />
+              )}
+
+              {activeTab === "queen" && (
+                <QueenPanel
+                  fen={pos.fen}
+                  historyFens={pos.historyFens}
+                  endpoint={effectiveEndpoint}
+                  onEndpointChange={setCustomEndpoint}
+                  autoDiscovered={relay.url}
+                  capabilities={capabilities}
+                  queenChecking={queenChecking}
+                  onPlayUci={playUci}
+                  browserApi={browserApi}
+                  onBrowserApiChange={updateBrowserApi}
+                />
+              )}
+            </aside>
+          </div>
+
+          <footer className="app-footer">
+            Grounded game-state facts &amp; evaluations come from chess.js + Stockfish 19 in your
+            browser; Queen 4B runs natively on your Colab GPU with full history and zero prompt
+            poisoning.
+          </footer>
+        </div>
+      </div>
+    </Gate>
+  );
+}
