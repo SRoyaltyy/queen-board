@@ -56,7 +56,7 @@ export function FarmPanel({
   const [customMatchup, setCustomMatchup] = useState(false);
   const [customWhiteElo, setCustomWhiteElo] = useState(2200);
   const [customBlackElo, setCustomBlackElo] = useState(1400);
-  const [commentEveryMove, setCommentEveryMove] = useState(false);
+  const [commentEveryMove, setCommentEveryMove] = useState(true);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const queenRows = rows.filter((r) => Boolean(r.queen_best_san));

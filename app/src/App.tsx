@@ -219,6 +219,9 @@ export function App() {
   );
   const [farmSyncedCount, setFarmSyncedCount] = useState(0);
   const farmedQueenByFenRef = useRef<Map<string, QueenParsedAnalysis>>(new Map());
+  const [queenCacheVersion, setQueenCacheVersion] = useState(0);
+  const [manualQueenTrigger, setManualQueenTrigger] = useState(0);
+  const manualQueenFenRef = useRef<string | null>(null);
   const [farmConfig, setFarmConfig] = useState<FarmConfig>(() => ({
     minElo: 1000,
     maxElo: 2500,
@@ -230,15 +233,20 @@ export function App() {
   const farmAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
+    let added = false;
     for (const fg of farmedGames) {
       for (const r of fg.rows) {
         const key = fenPosKey(r.fen);
         if (!farmedQueenByFenRef.current.has(key)) {
           const parsed = farmRowToQueenParsed(r);
-          if (parsed) farmedQueenByFenRef.current.set(key, parsed);
+          if (parsed) {
+            farmedQueenByFenRef.current.set(key, parsed);
+            added = true;
+          }
         }
       }
     }
+    if (added) setQueenCacheVersion((v) => v + 1);
     try {
       localStorage.setItem("queen-farmed-games", JSON.stringify(farmedGames.slice(-15)));
     } catch {
@@ -424,30 +432,90 @@ export function App() {
     return () => clearInterval(timer);
   }, [relay.url]);
 
-  // Core analysis effect: Stockfish MultiPV -> Null-Move Threat -> Causal 3-Section Coach -> Single Queen 4B Pass
+  // Core analysis effect: Frame-0 stored Queen/eval -> Abortable Stockfish -> Null-Move Threat -> Anti-Clog Queen 4B
   useEffect(() => {
     if (engineBrokenRef.current || farmRunning) return;
     let cancelled = false;
     const queenAbort = new AbortController();
+    const posKey = fenPosKey(pos.fen);
+    const cacheKey = `${pos.fen}|${pos.lastMoveUci ?? ""}`;
+
+    // 0) Frame-0 synchronous update so scrubbing NEVER freezes on stale commentary from another ply
+    const preFarmedQueen = farmedQueenByFenRef.current.get(posKey) ?? null;
+    const cachedQueenReport = queenReportCacheRef.current.get(cacheKey);
+    const cachedPrev = pos.prevFen ? evalCacheRef.current.get(pos.prevFen) : undefined;
+    const cachedCurr = evalCacheRef.current.get(pos.fen);
+    const cachedThreat = threatCacheRef.current.has(pos.fen)
+      ? threatCacheRef.current.get(pos.fen) ?? null
+      : null;
+
+    if (cachedCurr) {
+      const currEval0 = topEvalWhite(pos.fen, cachedCurr);
+      const prevEval0 = pos.prevFen ? topEvalWhite(pos.prevFen, cachedPrev) : { cp: null, mate: null };
+      setEngineState("ready");
+      setDepth(cachedCurr.depth);
+      setPvs(cachedCurr.pvs);
+      setCpWhite(currEval0.cp);
+      setMateWhite(currEval0.mate);
+      setCoachReport(
+        cachedQueenReport ??
+          buildLocalCoachReport({
+            fen: pos.fen,
+            pvs: cachedCurr.pvs,
+            prevFen: pos.prevFen,
+            lastMoveUci: pos.lastMoveUci,
+            prevEvalCpWhite: prevEval0.cp,
+            currEvalCpWhite: currEval0.cp,
+            currMateWhite: currEval0.mate,
+            prevBestUci: cachedPrev?.pvs[0]?.move ?? null,
+            secondBestMoverCp: cachedPrev?.pvs[1]?.cp ?? null,
+            nullMoveThreat: cachedThreat,
+            queenParsed: preFarmedQueen,
+          })
+      );
+    } else {
+      // Immediately clear stale Queen commentary from previous ply (or show this ply's stored Queen in 0ms!)
+      setCoachReport(
+        buildLocalCoachReport({
+          fen: pos.fen,
+          pvs: [],
+          prevFen: pos.prevFen,
+          lastMoveUci: pos.lastMoveUci,
+          nullMoveThreat: cachedThreat,
+          queenParsed: preFarmedQueen,
+        })
+      );
+    }
 
     const run = async () => {
       try {
-        setEngineState((s) => (s === "off" ? "boot" : "thinking"));
+        if (!cachedCurr) {
+          setEngineState((s) => (s === "off" ? "boot" : "thinking"));
+        }
 
-        let prevRes = pos.prevFen ? evalCacheRef.current.get(pos.prevFen) : undefined;
+        let prevRes = cachedPrev;
         if (pos.prevFen && !prevRes) {
-          prevRes = await analyzePosition(pos.prevFen, 380, 3);
-          if (cancelled) return;
-          evalCacheRef.current.set(pos.prevFen, prevRes);
+          const r = await analyzePosition(pos.prevFen, 350, 3, queenAbort.signal);
+          if (cancelled || queenAbort.signal.aborted) return;
+          if (r.pvs.length > 0) {
+            prevRes = r;
+            evalCacheRef.current.set(pos.prevFen, r);
+          }
         }
 
-        let currRes = evalCacheRef.current.get(pos.fen);
+        let currRes = cachedCurr;
         if (!currRes) {
-          currRes = await analyzePosition(pos.fen, 850, 3);
-          if (cancelled) return;
-          evalCacheRef.current.set(pos.fen, currRes);
+          const r = await analyzePosition(pos.fen, 700, 3, queenAbort.signal);
+          if (cancelled || queenAbort.signal.aborted) return;
+          if (r.pvs.length > 0) {
+            currRes = r;
+            evalCacheRef.current.set(pos.fen, r);
+          } else {
+            currRes = r;
+          }
         }
 
+        if (cancelled) return;
         setEngineState("ready");
         setDepth(currRes.depth);
         setPvs(currRes.pvs);
@@ -460,10 +528,8 @@ export function App() {
         const prevBestUci = prevRes?.pvs[0]?.move ?? null;
         const secondBestMoverCp = prevRes?.pvs[1]?.cp ?? null;
 
-        // 1) Instant grounded report (using cached threat & any pre-farmed Queen commentary)
-        const cacheKey = `${pos.fen}|${pos.lastMoveUci ?? ""}`;
-        const cachedQueenReport = queenReportCacheRef.current.get(cacheKey);
-        const preFarmedQueen = farmedQueenByFenRef.current.get(fenPosKey(pos.fen)) ?? null;
+        // 1) Instant grounded report (re-reading latest preFarmedQueen in case cache updated)
+        const latestQueen = farmedQueenByFenRef.current.get(posKey) ?? null;
         let nullThreat: NullMoveThreatResult | null = threatCacheRef.current.has(pos.fen)
           ? threatCacheRef.current.get(pos.fen) ?? null
           : null;
@@ -481,7 +547,7 @@ export function App() {
             prevBestUci,
             secondBestMoverCp,
             nullMoveThreat: nullThreat,
-            queenParsed: preFarmedQueen,
+            queenParsed: latestQueen,
           });
 
         setCoachReport(baseReport);
@@ -495,10 +561,10 @@ export function App() {
           });
         }
 
-        // 2) Fast Null-Move Threat Probe (~220ms) to expose opponent threats & prophylaxis
+        // 2) Fast Abortable Null-Move Threat Probe (~200ms)
         if (!threatCacheRef.current.has(pos.fen)) {
-          nullThreat = await analyzeNullMoveThreat(pos.fen, 220);
-          if (cancelled) return;
+          nullThreat = await analyzeNullMoveThreat(pos.fen, 200, queenAbort.signal);
+          if (cancelled || queenAbort.signal.aborted) return;
           threatCacheRef.current.set(pos.fen, nullThreat);
 
           if (!cachedQueenReport && nullThreat) {
@@ -513,17 +579,21 @@ export function App() {
               prevBestUci,
               secondBestMoverCp,
               nullMoveThreat: nullThreat,
-              queenParsed: preFarmedQueen,
+              queenParsed: latestQueen,
             });
             setCoachReport(withThreat);
           }
         }
 
-        // 3) Single debounced Queen 4B enrichment (native prompt + history, zero flooding)
+        // 3) Single debounced Queen 4B enrichment (1.2s settle prevents clogging Colab while scrubbing)
         setQueenError(null);
-        if (!cachedQueenReport && !preFarmedQueen && capabilities?.ok && queenLiveEnabled) {
-          await new Promise((r) => setTimeout(r, 220));
-          if (cancelled) return;
+        if (!cachedQueenReport && !latestQueen && capabilities?.ok && queenLiveEnabled) {
+          const isManualAsk = manualQueenFenRef.current === pos.fen;
+          const settleMs = isManualAsk ? 0 : 1200;
+          if (settleMs > 0) {
+            await new Promise((r) => setTimeout(r, settleMs));
+            if (cancelled || queenAbort.signal.aborted) return;
+          }
           setQueenThinking(true);
           const enriched = await fetchGroundedCoaching({
             endpoint: endpointRef.current,
@@ -551,6 +621,40 @@ export function App() {
             }
             queenReportCacheRef.current.set(cacheKey, enriched.report);
             setCoachReport(enriched.report);
+
+            // Permanently store Queen's commentary on this FEN & inside the loaded FarmedGame
+            const qParsed = enriched.report.queen_analysis;
+            if (qParsed) {
+              farmedQueenByFenRef.current.set(posKey, qParsed);
+              setQueenCacheVersion((v) => v + 1);
+
+              if (timeline.loadedGameId) {
+                const sfBestSan = enriched.report.best_move?.san ?? "";
+                const qBestSan = qParsed.best_move_san ?? "";
+                const loadedId = timeline.loadedGameId;
+                setFarmedGames((prev) => {
+                  const idx = prev.findIndex((g) => g.gameId === loadedId);
+                  if (idx < 0) return prev;
+                  const target = prev[idx];
+                  const nextRows = target.rows.map((r) =>
+                    fenPosKey(r.fen) === posKey
+                      ? {
+                          ...r,
+                          queen_best_san: qBestSan,
+                          queen_agrees_sf: qBestSan ? String(qBestSan === sfBestSan) : "",
+                          queen_eval: qParsed.evaluation ?? "",
+                          queen_critical_line: qParsed.critical_line_san.join(" "),
+                          queen_explanation: qParsed.analysis_clean ?? "",
+                        }
+                      : r
+                  );
+                  const copy = [...prev];
+                  copy[idx] = { ...target, rows: nextRows };
+                  setFarmRows(copy.flatMap((g) => g.rows).slice(-500));
+                  return copy;
+                });
+              }
+            }
           } else if (enriched.error && enriched.error !== "aborted") {
             setQueenError(enriched.error);
           }
@@ -578,11 +682,13 @@ export function App() {
     pos.prevFen,
     pos.lastMoveUci,
     timeline.cursor,
+    timeline.loadedGameId,
     capabilities?.ok,
     capabilities?.hasCoach,
     queenLiveEnabled,
     browserApi,
     farmRunning,
+    manualQueenTrigger,
   ]);
 
   const stopContinuousFarm = useCallback(() => {
@@ -640,8 +746,9 @@ export function App() {
             loadedGameId: gameId,
           });
 
-          let prevRes = await analyzePosition(g.fen(), 220, 3);
+          let prevRes = await analyzePosition(g.fen(), 220, 3, ctrl.signal);
           if (ctrl.signal.aborted) break;
+          if (prevRes.pvs.length > 0) evalCacheRef.current.set(g.fen(), prevRes);
 
           for (let ply = 1; ply <= 80; ply++) {
             if (ctrl.signal.aborted || g.isGameOver()) break;
@@ -652,7 +759,7 @@ export function App() {
             setFarmMatch({ gameId, whiteElo, blackElo, ply });
             setFarmStatus(`W ${whiteElo} vs B ${blackElo} · ply ${ply} thinking…`);
 
-            const botUci = await computeBotMove(prevFen, moverElo);
+            const botUci = await computeBotMove(prevFen, moverElo, ctrl.signal);
             if (ctrl.signal.aborted || !botUci || botUci === "(none)" || botUci.length < 4) break;
 
             const mv = g.move({
@@ -674,8 +781,9 @@ export function App() {
               loadedGameId: gameId,
             });
 
-            const currRes = await analyzePosition(currFen, 350, 3);
+            const currRes = await analyzePosition(currFen, 350, 3, ctrl.signal);
             if (ctrl.signal.aborted) break;
+            if (currRes.pvs.length > 0) evalCacheRef.current.set(currFen, currRes);
             setDepth(currRes.depth);
             setPvs(currRes.pvs);
 
@@ -684,8 +792,9 @@ export function App() {
             setCpWhite(currEvalObj.cp);
             setMateWhite(currEvalObj.mate);
 
-            const nullThreat = await analyzeNullMoveThreat(currFen, 160);
+            const nullThreat = await analyzeNullMoveThreat(currFen, 160, ctrl.signal);
             if (ctrl.signal.aborted) break;
+            threatCacheRef.current.set(currFen, nullThreat);
 
             const localRep = buildLocalCoachReport({
               fen: currFen,
@@ -716,11 +825,11 @@ export function App() {
               Math.abs(currEvalObj.cp ?? 0) >= 150;
             const shouldQueryQueen =
               Boolean(capabilities?.ok) &&
-              ply > farmConfig.skipOpeningPlies &&
               (Boolean(opts.commentEveryMove) ||
-                !farmConfig.onlyInteresting ||
-                isMistakeOrSharp ||
-                (isSingleSpectator && (lastQueenPly === 0 || ply - lastQueenPly >= 4)));
+                (ply > farmConfig.skipOpeningPlies &&
+                  (!farmConfig.onlyInteresting ||
+                    isMistakeOrSharp ||
+                    (isSingleSpectator && (lastQueenPly === 0 || ply - lastQueenPly >= 4)))));
 
             let qBest = "";
             let qEval = "";
@@ -750,6 +859,7 @@ export function App() {
                 qCrit = qRes.parsed.critical_line_san.join(" ");
                 qExpl = qRes.parsed.analysis_clean ?? "";
                 farmedQueenByFenRef.current.set(fenPosKey(currFen), qRes.parsed);
+                setQueenCacheVersion((v) => v + 1);
 
                 const mergedRep = buildLocalCoachReport({
                   fen: currFen,
@@ -852,7 +962,7 @@ export function App() {
         whiteElo: opts?.whiteElo,
         blackElo: opts?.blackElo,
         switchToCoach: true,
-        commentEveryMove: opts?.commentEveryMove,
+        commentEveryMove: opts?.commentEveryMove ?? true,
       });
     },
     [runBotMatchLoop]
@@ -879,6 +989,7 @@ export function App() {
           badges.set(r.ply, { label, tone: CLASSIFICATION_TONES[label] });
         }
       }
+      setQueenCacheVersion((v) => v + 1);
 
       const targetCursor = Math.max(
         0,
@@ -1312,7 +1423,29 @@ export function App() {
       });
     }
     return out;
-  }, [pos.allSan, pos.allFens, plyBadges, farmRows.length]);
+  }, [pos.allSan, pos.allFens, plyBadges, farmRows.length, queenCacheVersion]);
+
+  const queenCommentPlies = useMemo<number[]>(() => {
+    const out: number[] = [];
+    for (let i = 0; i < pos.allFens.length; i++) {
+      if (farmedQueenByFenRef.current.has(fenPosKey(pos.allFens[i]))) {
+        out.push(i + 1);
+      }
+    }
+    return out;
+  }, [pos.allFens, queenCacheVersion]);
+
+  const jumpNextQueenPly = useCallback(() => {
+    if (queenCommentPlies.length === 0) return;
+    const next = queenCommentPlies.find((p) => p > timeline.cursor) ?? queenCommentPlies[0];
+    handleJump(next);
+  }, [queenCommentPlies, timeline.cursor, handleJump]);
+
+  const handleAskQueenNow = useCallback(() => {
+    setQueenError(null);
+    manualQueenFenRef.current = pos.fen;
+    setManualQueenTrigger((n) => n + 1);
+  }, [pos.fen]);
 
   const statusText = pos.game.isCheckmate()
     ? `Checkmate — ${pos.game.turn() === "w" ? "Black" : "White"} wins`
@@ -1595,9 +1728,13 @@ export function App() {
                   queenError={queenError}
                   queenStatus={queenStatus}
                   queenStatusFresh={Date.now() - queenStatusAt < 300000}
+                  currentPly={timeline.cursor}
+                  queenCommentPlies={queenCommentPlies}
                   onWakeQueen={() => {
                     sendWakeSignal();
                   }}
+                  onAskQueenNow={handleAskQueenNow}
+                  onJumpNextQueenPly={jumpNextQueenPly}
                   onPlayUci={playUci}
                   onHoverMove={setHoverMoveUci}
                   onHoverThreat={setHoverThreatUci}

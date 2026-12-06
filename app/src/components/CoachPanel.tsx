@@ -47,7 +47,11 @@ export function CoachPanel({
   queenError,
   queenStatus,
   queenStatusFresh,
+  currentPly,
+  queenCommentPlies,
   onWakeQueen,
+  onAskQueenNow,
+  onJumpNextQueenPly,
   onPlayUci,
   onHoverMove,
   onHoverThreat,
@@ -76,7 +80,11 @@ export function CoachPanel({
   queenError: string | null;
   queenStatus: string;
   queenStatusFresh: boolean;
+  currentPly: number;
+  queenCommentPlies: number[];
   onWakeQueen: () => void;
+  onAskQueenNow: () => void;
+  onJumpNextQueenPly: () => void;
   onPlayUci: (uci: string) => void;
   onHoverMove: (uci: string | null) => void;
   onHoverThreat: (uci: string | null) => void;
@@ -86,6 +94,12 @@ export function CoachPanel({
   onPinPvStep: (step: PvStep | null) => void;
 }) {
   const [elapsedSec, setElapsedSec] = useState(0);
+  const [showFullQueenNote, setShowFullQueenNote] = useState(false);
+
+  useEffect(() => {
+    setShowFullQueenNote(false);
+  }, [report?.fen]);
+
   useEffect(() => {
     if (!queenThinking) {
       setElapsedSec(0);
@@ -298,6 +312,131 @@ export function CoachPanel({
           )}
         </article>
 
+        {/* DEDICATED QUEEN 4B COMMENTARY FOR THIS PLY (ALWAYS VISIBLE) */}
+        {(queenLiveEnabled || qAnalysis) && (
+          <article className="coach-section" id="section-queen-commentary">
+            <div className="section-kicker">
+              <span className="section-label" style={{ color: "var(--accent)" }}>
+                ♛ Queen 4B Commentary{currentPly > 0 ? ` · Ply ${currentPly}` : ""}
+              </span>
+              {qAnalysis?.best_move_san ? (
+                <span className="eval-swing" style={{ color: "var(--accent)" }}>
+                  {best && best.queen_agrees
+                    ? `Agrees with SF (${qAnalysis.best_move_san})`
+                    : `Queen prefers ${qAnalysis.best_move_san}`}
+                </span>
+              ) : queenThinking ? (
+                <span className="eval-swing">
+                  analyzing… {elapsedSec > 0 ? `${elapsedSec}s` : ""}
+                </span>
+              ) : (
+                <span className="eval-swing">
+                  {queenCommentPlies.length > 0
+                    ? `${queenCommentPlies.length} ♛ plies saved`
+                    : "on demand"}
+                </span>
+              )}
+            </div>
+
+            {qAnalysis ? (
+              <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: "0.8rem" }}>
+                <div className="queen-meta-row">
+                  {qAnalysis.best_move_san && (
+                    <span>
+                      <strong>Best:</strong> {qAnalysis.best_move_san}
+                    </span>
+                  )}
+                  {qAnalysis.evaluation && (
+                    <span>
+                      <strong>Eval:</strong> {qAnalysis.evaluation}
+                    </span>
+                  )}
+                </div>
+                {qAnalysis.critical_line_san.length > 0 && (
+                  <div className="pv-strip">
+                    <strong>Queen line:</strong>{" "}
+                    <code>{qAnalysis.critical_line_san.join(" ")}</code>
+                  </div>
+                )}
+                <p style={{ margin: 0, lineHeight: 1.5, color: "var(--text-primary)" }}>
+                  {showFullQueenNote || qAnalysis.analysis_clean.length <= 520
+                    ? qAnalysis.analysis_clean
+                    : `${qAnalysis.analysis_clean.slice(0, 520).trimEnd()}…`}
+                </p>
+                {qAnalysis.analysis_clean.length > 520 && (
+                  <div>
+                    <button
+                      type="button"
+                      className="btn btn-xs"
+                      onClick={() => setShowFullQueenNote((v) => !v)}
+                    >
+                      {showFullQueenNote ? "Show less" : "Read full Queen note"}
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : queenThinking ? (
+              <p className="plan-rationale" style={{ margin: 0 }}>
+                Queen 4B is generating live commentary for{" "}
+                {currentPly > 0 ? `ply ${currentPly}` : "this position"} (~25–45s on L4). Once
+                ready, it saves permanently onto this move with a ♛ badge for instant replay.
+              </p>
+            ) : queenError ? (
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <p style={{ margin: 0, fontSize: "0.78rem", color: "var(--semantic-orange)" }}>
+                  Queen did not respond ({queenError}) — grounded Stockfish coaching below is active.
+                </p>
+                {queenOnline && (
+                  <div>
+                    <button type="button" className="btn btn-xs" onClick={onAskQueenNow}>
+                      ♛ Retry Queen on this ply
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <p className="plan-rationale" style={{ margin: 0 }}>
+                  {queenOnline
+                    ? "No saved Queen commentary on this ply yet — pause here ~1s for auto-analysis, or request it now."
+                    : "No saved Queen commentary on this ply (Colab GPU offline)."}
+                </p>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  {queenOnline ? (
+                    <button
+                      id="ask-queen-now-btn"
+                      type="button"
+                      className="btn btn-xs btn-primary"
+                      onClick={onAskQueenNow}
+                    >
+                      ♛ Ask Queen on ply {currentPly}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-primary"
+                      onClick={onWakeQueen}
+                      disabled={wakeBusy}
+                    >
+                      {wakeBusy ? "Waking…" : "Wake Queen"}
+                    </button>
+                  )}
+                  {queenCommentPlies.length > 0 && (
+                    <button
+                      id="next-queen-ply-btn"
+                      type="button"
+                      className="btn btn-xs"
+                      onClick={onJumpNextQueenPly}
+                    >
+                      Next ♛ ply →
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+          </article>
+        )}
+
         {/* SECTION 2: BEST MOVE & STRATEGIC PLAN */}
         {best && (
           <article
@@ -388,38 +527,6 @@ export function CoachPanel({
                   </p>
                 )}
                 {best.line_payoff && <p className="pv-payoff">{best.line_payoff}</p>}
-              </div>
-            )}
-
-            {/* Queen 4B GM Insight */}
-            {queenLiveEnabled && (queenThinking || qAnalysis || queenError) && (
-              <div className="queen-insight-box">
-                <div className="queen-insight-head">
-                  <span>♛ Queen 4B GM Insight</span>
-                  {qAnalysis?.best_move_san ? (
-                    <span>
-                      {best.queen_agrees
-                        ? `Agrees (${qAnalysis.best_move_san})`
-                        : `Prefers ${qAnalysis.best_move_san}`}
-                    </span>
-                  ) : queenThinking ? (
-                    <span>{elapsedSec > 0 ? `${elapsedSec}s` : "running…"}</span>
-                  ) : null}
-                </div>
-                {queenThinking && !qAnalysis ? (
-                  <span>
-                    Queen 4B is running a full native pass (~20–35s on L4) — instant grounded
-                    coaching above is already ready.
-                  </span>
-                ) : queenError && !qAnalysis ? (
-                  <span style={{ color: "var(--semantic-orange)" }}>
-                    Queen did not respond ({queenError}) — grounded Stockfish coaching stands.
-                  </span>
-                ) : best.queen_insight ? (
-                  <span>{best.queen_insight}</span>
-                ) : (
-                  <span>Queen finished analysis — expand full GM notes below.</span>
-                )}
               </div>
             )}
           </article>
@@ -514,29 +621,6 @@ export function CoachPanel({
           </article>
         )}
       </div>
-
-      {/* Collapsible Full Queen 4B GM Output */}
-      {qAnalysis && (
-        <details className="queen-drawer">
-          <summary>
-            <span>Queen 4B Full GM Notes (cleaned SAN)</span>
-            <span className="eval-swing">{report?.synthesizer}</span>
-          </summary>
-          <div className="queen-drawer-body">
-            <div className="queen-meta-row">
-              {qAnalysis.best_move_san && <span>Best: {qAnalysis.best_move_san}</span>}
-              {qAnalysis.evaluation && <span>Eval: {qAnalysis.evaluation}</span>}
-            </div>
-            {qAnalysis.critical_line_san.length > 0 && (
-              <div className="pv-strip">
-                <strong>Critical line:</strong>
-                <code>{qAnalysis.critical_line_san.join(" ")}</code>
-              </div>
-            )}
-            <p style={{ margin: 0 }}>{qAnalysis.analysis_clean}</p>
-          </div>
-        </details>
-      )}
 
       {/* Compact Controls Footer */}
       <div className="controls-box">
