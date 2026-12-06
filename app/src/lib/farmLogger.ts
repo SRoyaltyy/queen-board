@@ -30,6 +30,59 @@ export interface FarmRow {
   queen_latency_ms: number | "";
 }
 
+export interface FarmedGame {
+  gameId: string;
+  whiteElo: number;
+  blackElo: number;
+  ucis: string[];
+  result: string;
+  rows: FarmRow[];
+}
+
+export function parseFarmedJsonlToGames(jsonlText: string): FarmedGame[] {
+  const byId = new Map<string, FarmRow[]>();
+  for (const line of jsonlText.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const row = JSON.parse(trimmed) as FarmRow;
+      if (!row.game_id || !row.move_san) continue;
+      const list = byId.get(row.game_id) ?? [];
+      list.push(row);
+      byId.set(row.game_id, list);
+    } catch {
+      // skip malformed line
+    }
+  }
+
+  const games: FarmedGame[] = [];
+  for (const [gameId, rows] of byId.entries()) {
+    rows.sort((a, b) => a.ply - b.ply);
+    const g = new Chess();
+    const ucis: string[] = [];
+    for (const r of rows) {
+      try {
+        const mv = g.move(r.move_san);
+        if (!mv) break;
+        ucis.push(`${mv.from}${mv.to}${mv.promotion ?? ""}`);
+      } catch {
+        break;
+      }
+    }
+    if (ucis.length > 0) {
+      games.push({
+        gameId,
+        whiteElo: rows[0].white_elo,
+        blackElo: rows[0].black_elo,
+        ucis,
+        result: g.isCheckmate() ? (g.turn() === "w" ? "0-1" : "1-0") : g.isDraw() ? "1/2-1/2" : "*",
+        rows,
+      });
+    }
+  }
+  return games;
+}
+
 export const FARM_CSV_HEADERS: Array<keyof FarmRow> = [
   "timestamp",
   "game_id",
