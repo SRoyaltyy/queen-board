@@ -418,17 +418,23 @@ export function analyzeGameState(params: {
           }
         }
 
-        // 3. Self-blocking / piece obstruction (e.g., 2...Ke7 blocking Qd8 & Bf8)
+        // 3. Self-blocking / piece obstruction (e.g., 2...Ke7 blocking Qd8 & Bf8, or trapping a home-rank bishop)
         const mobAfter = pieceMobility(fen, mover);
         const blocked: string[] = [];
         const freed: string[] = [];
+        const checkBlocking =
+          moved.piece === "k" ||
+          ["inaccuracy", "mistake", "blunder"].includes(classification.label);
         for (const sq of ALL_SQUARES) {
           if (sq === moved.from || sq === moved.to) continue;
           const p = board.get(sq);
           if (!p || p.color !== mover || p.type === "p" || p.type === "k") continue;
           const beforeCnt = mobBefore.get(sq)?.size ?? 0;
           const afterCnt = mobAfter.get(sq)?.size ?? 0;
-          if (beforeCnt - afterCnt >= 2) {
+          if (
+            (checkBlocking && beforeCnt - afterCnt >= 2) ||
+            (p.type === "b" && beforeCnt >= 2 && afterCnt === 0)
+          ) {
             blocked.push(`${PIECE_NAMES[p.type]} on ${sq}`);
           } else if (afterCnt - beforeCnt >= 3) {
             freed.push(`${PIECE_NAMES[p.type]} on ${sq}`);
@@ -930,7 +936,7 @@ export function compareCandidates(
       summary = `${alt.san} (${alt.eval_display}) lets the opponent consolidate, while ${best.san} (${best.eval_display}) keeps the initiative with check.`;
     } else {
       const extra = uniqueAlt.length > 0 ? ` (${uniqueAlt.slice(0, 2).join(", ").toLowerCase()})` : "";
-      summary = `${alt.san} (${alt.eval_display}) aims to ${lowerFirst(altTrait)}${extra}, but ${best.san} (${best.eval_display}) is stronger by ${diffLabel || "a clear margin"}: ${lowerFirst(bestStrength)}.`;
+      summary = `${alt.san} (${alt.eval_display}) ${lowerFirst(altTrait)}${extra}, but ${best.san} (${best.eval_display}) is stronger by ${diffLabel || "a clear margin"}: ${lowerFirst(bestStrength)}.`;
     }
 
     return {
@@ -1038,7 +1044,7 @@ export function parseQueenOutput(
     const escaped = base.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const pat = new RegExp(`(?<![A-Za-z0-9])${escaped}(?![A-Za-z0-9])`);
     for (const s of sentences) {
-      if (pat.test(s) && s.length >= 25 && !/^The root position arises after/i.test(s)) {
+      if (pat.test(s) && s.length >= 25 && !/^The (?:root )?position arises after/i.test(s)) {
         moveMentions[san] = s;
         break;
       }
@@ -1047,7 +1053,7 @@ export function parseQueenOutput(
 
   const keyInsights: string[] = [];
   for (const s of sentences) {
-    if (/^The root position (?:arises after|is a )/i.test(s)) continue;
+    if (/^The (?:root )?position (?:arises after|is a )/i.test(s)) continue;
     if (s.length < 20) continue;
     keyInsights.push(s);
     if (keyInsights.length >= 2) break;
