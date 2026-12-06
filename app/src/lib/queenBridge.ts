@@ -145,6 +145,25 @@ function cleanBase(endpoint: string): string {
   return endpoint.trim().replace(/\/+$/, "");
 }
 
+// Global single-flight queue so the browser NEVER sends two concurrent GPU requests
+// to Colab's vLLM engine (which can deadlock if hit concurrently without a server lock).
+let queenGpuQueue: Promise<unknown> = Promise.resolve();
+
+function enqueueQueenGpu<T>(
+  signal: AbortSignal | undefined,
+  fn: () => Promise<T>,
+  abortedResult: T
+): Promise<T> {
+  if (signal?.aborted) return Promise.resolve(abortedResult);
+  const run = async (): Promise<T> => {
+    if (signal?.aborted) return abortedResult;
+    return fn();
+  };
+  const next = queenGpuQueue.then(run, run);
+  queenGpuQueue = next.catch(() => {});
+  return next;
+}
+
 export async function probeQueenBridge(endpoint: string): Promise<BridgeCapabilities> {
   const base = cleanBase(endpoint);
   if (!base) {
@@ -152,6 +171,7 @@ export async function probeQueenBridge(endpoint: string): Promise<BridgeCapabili
   }
 
   const started = Date.now();
+  let pingOk = false;
   let hasCoach = false;
   let synthesizer = "grounded-wrapper";
   let gpu: string | undefined;
@@ -163,6 +183,7 @@ export async function probeQueenBridge(endpoint: string): Promise<BridgeCapabili
     const pingRes = await fetch(`${base}/ping`, { signal: ctrl.signal });
     clearTimeout(timer);
     if (pingRes.ok) {
+      pingOk = true;
       const info = await pingRes.json();
       if (Array.isArray(info.capabilities) && info.capabilities.includes("coach")) {
         hasCoach = true;
@@ -174,11 +195,11 @@ export async function probeQueenBridge(endpoint: string): Promise<BridgeCapabili
     // proceed to real generation probe
   }
 
-  // 2) Verify with a real tiny 4-token generation probe so dead/stale bridges never show live
+  // 2) Verify with a real tiny 4-token generation probe so dead/wedged bridges never show live
   const probe = await queryQueenNative(base, START_FEN, {
     prompt: "Reply with the single word: ready",
     maxTokens: 4,
-    timeoutMs: 15000,
+    timeoutMs: 20000,
   });
 
   if (probe.ok) {
@@ -196,7 +217,9 @@ export async function probeQueenBridge(endpoint: string): Promise<BridgeCapabili
     ok: false,
     hasCoach: false,
     synthesizer: "none",
-    detail: `No answer after ${Math.round((Date.now() - started) / 1000)}s. ${probe.error ?? ""}`.trim(),
+    detail: pingOk
+      ? `Bridge /ping responded, but GPU /query timed out — restart Cell 3 in Colab.`
+      : `No answer after ${Math.round((Date.now() - started) / 1000)}s. ${probe.error ?? ""}`.trim(),
   };
 }
 
@@ -219,13 +242,13 @@ export async function queryQueenNative(
   const base = cleanBase(endpoint);
   if (!base) return { ok: false, error: "No Queen bridge endpoint set." };
 
-  const urls = [`${base}/query`, `${base}/analyze`];
+  const timeoutMs = options.timeoutMs ?? 90000;
   const payload: Record<string, unknown> = {
     fen,
     max_tokens: options.maxTokens ?? 1024,
   };
   if (options.history && options.history.length > 0) {
-    payload.history = options.history;
+    payload.history = options.history.slice(-8);
   }
   // Only send custom prompt for tiny readiness probes (<= 8 tokens).
   // For real chess analysis, omit `prompt` so Queen uses its native trained prompt!
@@ -233,48 +256,62 @@ export async function queryQueenNative(
     payload.prompt = options.prompt;
   }
 
-  let lastErr = "";
-  for (const url of urls) {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), options.timeoutMs ?? 60000);
-    const onExternalAbort = () => ctrl.abort();
-    options.signal?.addEventListener("abort", onExternalAbort, { once: true });
+  // Run strictly 1-at-a-time on the Colab GPU. Once dispatched, do NOT abort the HTTP
+  // socket on cursor changes so the GPU finishes cleanly and zero work is wasted!
+  return enqueueQueenGpu(
+    options.signal,
+    async () => {
+      const urls = [`${base}/query`, `${base}/analyze`];
+      let lastErr = "";
 
-    try {
-      const res = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-        signal: ctrl.signal,
-      });
-      clearTimeout(timer);
-      options.signal?.removeEventListener("abort", onExternalAbort);
+      for (let i = 0; i < urls.length; i++) {
+        const url = urls[i];
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), timeoutMs);
 
-      const text = await res.text();
-      if (!res.ok) {
-        lastErr = `HTTP ${res.status}: ${text.slice(0, 180)}`;
-        continue;
+        try {
+          const res = await fetch(url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+            signal: ctrl.signal,
+          });
+          clearTimeout(timer);
+
+          const text = await res.text();
+          if (!res.ok) {
+            lastErr = `HTTP ${res.status}: ${text.slice(0, 180)}`;
+            // Only try /analyze fallback if /query itself is missing (404/405)
+            if (i === 0 && (res.status === 404 || res.status === 405)) {
+              continue;
+            }
+            break;
+          }
+          const startIdx = text.indexOf("{");
+          const data = JSON.parse(startIdx >= 0 ? text.slice(startIdx) : text);
+          const explanation = String(data.explanation ?? data.text ?? data.reasoning ?? "");
+          const parsed: QueenParsedAnalysis =
+            data.parsed_queen && typeof data.parsed_queen === "object"
+              ? data.parsed_queen
+              : parseQueenOutput(explanation, fen, data.best_move_uci ?? null, data.critical_line);
+
+          return { ok: true, raw: data, parsed };
+        } catch (err) {
+          clearTimeout(timer);
+          if (ctrl.signal.aborted) {
+            lastErr = `Colab GPU timed out (>${Math.round(timeoutMs / 1000)}s) — if Queen is stuck, restart Cell 3 in Colab.`;
+          } else {
+            lastErr = err instanceof Error ? err.message : String(err);
+          }
+          // Do NOT fall through to /analyze after a timeout or network failure!
+          break;
+        }
       }
-      const startIdx = text.indexOf("{");
-      const data = JSON.parse(startIdx >= 0 ? text.slice(startIdx) : text);
-      const explanation = String(data.explanation ?? data.text ?? data.reasoning ?? "");
-      const parsed: QueenParsedAnalysis =
-        data.parsed_queen && typeof data.parsed_queen === "object"
-          ? data.parsed_queen
-          : parseQueenOutput(explanation, fen, data.best_move_uci ?? null, data.critical_line);
 
-      return { ok: true, raw: data, parsed };
-    } catch (err) {
-      clearTimeout(timer);
-      options.signal?.removeEventListener("abort", onExternalAbort);
-      if (options.signal?.aborted) {
-        return { ok: false, error: "aborted" };
-      }
-      lastErr = err instanceof Error ? err.message : String(err);
-    }
-  }
-
-  return { ok: false, error: lastErr || "Bridge request failed" };
+      return { ok: false, error: lastErr || "Bridge request failed" };
+    },
+    { ok: false, error: "aborted" }
+  );
 }
 
 export async function polishWithBrowserApi(
@@ -392,68 +429,81 @@ export async function fetchGroundedCoaching(params: {
     nullMoveThreat: params.nullMoveThreat ?? null,
   });
 
-  // Prefer the upgraded /coach endpoint when available
+  // Prefer the upgraded /coach endpoint when available (serialized through single-flight GPU queue)
   if (params.hasCoachEndpoint) {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 75000);
-    const onAbort = () => ctrl.abort();
-    params.signal?.addEventListener("abort", onAbort, { once: true });
-
-    try {
-      const res = await fetch(`${base}/coach`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          fen: params.fen,
-          history: params.history,
-          pvs: params.pvs,
-          prev_fen: params.prevFen ?? null,
-          last_move_uci: params.lastMoveUci ?? null,
-          prev_eval_cp_white: params.prevEvalCpWhite ?? null,
-          curr_eval_cp_white: params.currEvalCpWhite ?? null,
-          curr_mate_white: params.currMateWhite ?? null,
-          prev_best_uci: params.prevBestUci ?? null,
-          second_best_cp_mover: params.secondBestMoverCp ?? null,
-          include_queen: true,
-          use_synthesizer: true,
-          max_tokens: 768,
-        }),
-        signal: ctrl.signal,
-      });
-      clearTimeout(timer);
-      params.signal?.removeEventListener("abort", onAbort);
-
-      if (res.ok) {
-        let report = (await res.json()) as CoachReport;
-        // Merge rich client-side causal PV steps, threat & refutation lines into bridge response
-        report.game_state.threat = report.game_state.threat ?? localBaseline.game_state.threat;
-        if (report.best_move && localBaseline.best_move) {
-          report.best_move.pv_steps = report.best_move.pv_steps ?? localBaseline.best_move.pv_steps;
-          report.best_move.line_payoff = report.best_move.line_payoff ?? localBaseline.best_move.line_payoff;
-          report.best_move.stops_threat = report.best_move.stops_threat ?? localBaseline.best_move.stops_threat;
+    const coachRes = await enqueueQueenGpu(
+      params.signal,
+      async () => {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 90000);
+        try {
+          const res = await fetch(`${base}/coach`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              fen: params.fen,
+              history: params.history.slice(-8),
+              pvs: params.pvs,
+              prev_fen: params.prevFen ?? null,
+              last_move_uci: params.lastMoveUci ?? null,
+              prev_eval_cp_white: params.prevEvalCpWhite ?? null,
+              curr_eval_cp_white: params.currEvalCpWhite ?? null,
+              curr_mate_white: params.currMateWhite ?? null,
+              prev_best_uci: params.prevBestUci ?? null,
+              second_best_cp_mover: params.secondBestMoverCp ?? null,
+              include_queen: true,
+              use_synthesizer: true,
+              max_tokens: 768,
+            }),
+            signal: ctrl.signal,
+          });
+          clearTimeout(timer);
+          if (!res.ok) return { ok: false as const, status: res.status };
+          const report = (await res.json()) as CoachReport;
+          return { ok: true as const, report };
+        } catch {
+          clearTimeout(timer);
+          return { ok: false as const, status: 0 };
         }
-        report.comparisons = report.comparisons.map((c, idx) => ({
-          ...c,
-          refutation: c.refutation ?? localBaseline.comparisons[idx]?.refutation ?? null,
-        }));
-        if (params.browserApiSettings?.apiKey && report.synthesizer === "grounded-wrapper") {
-          report = await polishWithBrowserApi(report, params.browserApiSettings, params.signal);
-        }
-        return { ok: true, report };
+      },
+      { ok: false as const, status: -1 }
+    );
+
+    if (coachRes.status === -1) return { ok: false, error: "aborted" };
+    if (coachRes.ok) {
+      let report = coachRes.report;
+      // Merge rich client-side causal PV steps, threat & refutation lines into bridge response
+      report.game_state.threat = report.game_state.threat ?? localBaseline.game_state.threat;
+      if (report.best_move && localBaseline.best_move) {
+        report.best_move.pv_steps = report.best_move.pv_steps ?? localBaseline.best_move.pv_steps;
+        report.best_move.line_payoff = report.best_move.line_payoff ?? localBaseline.best_move.line_payoff;
+        report.best_move.stops_threat = report.best_move.stops_threat ?? localBaseline.best_move.stops_threat;
       }
-    } catch {
-      clearTimeout(timer);
-      params.signal?.removeEventListener("abort", onAbort);
-      if (params.signal?.aborted) return { ok: false, error: "aborted" };
-      // Fall through to native /query compatibility path!
+      report.comparisons = report.comparisons.map((c, idx) => ({
+        ...c,
+        refutation: c.refutation ?? localBaseline.comparisons[idx]?.refutation ?? null,
+      }));
+      if (params.browserApiSettings?.apiKey && report.synthesizer === "grounded-wrapper") {
+        report = await polishWithBrowserApi(report, params.browserApiSettings, params.signal);
+      }
+      return { ok: true, report };
+    }
+    if (coachRes.status !== 404 && coachRes.status !== 405) {
+      return {
+        ok: false,
+        error:
+          coachRes.status === 0
+            ? "Colab GPU timed out (>90s) — if Queen is stuck, restart Cell 3 in Colab."
+            : `Bridge /coach returned HTTP ${coachRes.status}`,
+      };
     }
   }
 
   // Compatibility path for existing Colab bridge (POST /query without custom prompt poisoning!)
   const qRes = await queryQueenNative(base, params.fen, {
-    history: params.history,
+    history: params.history.slice(-8),
     maxTokens: 768,
-    timeoutMs: 70000,
+    timeoutMs: 90000,
     signal: params.signal,
   });
 

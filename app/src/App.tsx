@@ -599,7 +599,7 @@ export function App() {
             endpoint: endpointRef.current,
             hasCoachEndpoint: capabilities.hasCoach,
             fen: pos.fen,
-            history: pos.historyFens,
+            history: pos.historyFens.slice(-8),
             pvs: currRes.pvs,
             prevFen: pos.prevFen,
             lastMoveUci: pos.lastMoveUci,
@@ -612,17 +612,15 @@ export function App() {
             browserApiSettings: browserApi,
             signal: queenAbort.signal,
           });
-          if (cancelled) return;
-          setQueenThinking(false);
           if (enriched.ok && enriched.report) {
             if (queenReportCacheRef.current.size > 60) {
               const firstKey = queenReportCacheRef.current.keys().next().value;
               if (firstKey !== undefined) queenReportCacheRef.current.delete(firstKey);
             }
             queenReportCacheRef.current.set(cacheKey, enriched.report);
-            setCoachReport(enriched.report);
 
             // Permanently store Queen's commentary on this FEN & inside the loaded FarmedGame
+            // even if the user stepped away while Colab was finishing!
             const qParsed = enriched.report.queen_analysis;
             if (qParsed) {
               farmedQueenByFenRef.current.set(posKey, qParsed);
@@ -655,8 +653,15 @@ export function App() {
                 });
               }
             }
-          } else if (enriched.error && enriched.error !== "aborted") {
-            setQueenError(enriched.error);
+            if (!cancelled) {
+              setQueenThinking(false);
+              setCoachReport(enriched.report);
+            }
+          } else if (!cancelled) {
+            setQueenThinking(false);
+            if (enriched.error && enriched.error !== "aborted") {
+              setQueenError(enriched.error);
+            }
           }
         } else {
           setQueenThinking(false);
