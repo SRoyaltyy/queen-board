@@ -1,4 +1,12 @@
 import { Chess, type Color, type Move, type PieceSymbol, type Square } from "chess.js";
+import {
+  buildThreatInfo,
+  deconstructPvLine,
+  detectDiscoveredOrDoubleCheck,
+  detectFork,
+  detectPin,
+  moveNeutralizesThreat,
+} from "./tactics";
 import type {
   CandidateAnalysis,
   CoachReport,
@@ -7,8 +15,11 @@ import type {
   MoveClassification,
   MoveComparison,
   MoveLabel,
+  NullMoveThreatResult,
   PvLine,
   QueenParsedAnalysis,
+  RefutationInfo,
+  ThreatInfo,
 } from "./types";
 
 const PIECE_NAMES: Record<PieceSymbol, string> = {
@@ -597,7 +608,8 @@ export function analyzeCandidateMove(
   moveUci: string,
   pvUcis?: string[],
   cpMover: number | null = null,
-  mateMover: number | null = null
+  mateMover: number | null = null,
+  threat: ThreatInfo | null = null
 ): CandidateAnalysis {
   const board = new Chess(fen);
   const mover = board.turn();
@@ -632,6 +644,8 @@ export function analyzeCandidateMove(
       rationale: "",
       follow_up_san: [moveUci],
       follow_up_note: "",
+      pv_steps: [],
+      line_payoff: "",
     };
   }
 
@@ -643,12 +657,33 @@ export function analyzeCandidateMove(
   const goalTags: string[] = [];
   const reasons: string[] = [];
 
+  const disc = detectDiscoveredOrDoubleCheck(after, moved);
+  const fork = detectFork(after, moved);
+  const pin = detectPin(after, moved);
+  const stopsThreat = moveNeutralizesThreat(fen, moveUci, threat);
+
   if (after.isCheckmate()) {
     goalTags.push("Checkmate");
     reasons.push(`${moved.san} delivers immediate checkmate!`);
+  } else if (disc === "double") {
+    goalTags.push("Double check");
+    reasons.push(`Delivers double check, forcing ${oppStr}'s king to move immediately.`);
+  } else if (disc === "discovered") {
+    goalTags.push("Discovered check");
+    reasons.push(`Unleashes a discovered check, winning a decisive tempo.`);
   } else if (after.isCheck()) {
     goalTags.push("Forcing check");
     reasons.push(`Gives check on ${moved.to}, seizing the initiative and forcing ${oppStr} to respond.`);
+  }
+
+  if (fork) {
+    goalTags.push("Fork");
+    reasons.push(`Forks ${oppStr}'s ${fork.join(" and ")} simultaneously.`);
+  }
+
+  if (stopsThreat && threat) {
+    goalTags.push("Stops threat");
+    reasons.push(`Neutralizes ${oppStr}'s threat of ${threat.san}.`);
   }
 
   if (moved.captured) {
@@ -667,6 +702,11 @@ export function analyzeCandidateMove(
       goalTags.push("Capture / Trade");
       reasons.push(`Captures ${oppStr}'s ${targetName} to simplify or gain concrete activity.`);
     }
+  }
+
+  if (pin) {
+    goalTags.push("Pin");
+    reasons.push(`Pins ${oppStr}'s ${pin.victim} against the ${pin.anchor}.`);
   }
 
   if (moved.isKingsideCastle() || moved.isQueensideCastle()) {
@@ -792,26 +832,20 @@ export function analyzeCandidateMove(
     }
   }
 
-  // Follow-up / Prep move from full Stockfish PV!
-  const followUpSan: string[] = [];
+  // Full causal PV deconstruction (move-by-move annotations + end-of-line payoff!)
+  const { steps: pvSteps, payoff: linePayoff } = deconstructPvLine(
+    fen,
+    pvUcis && pvUcis.length > 0 ? pvUcis : [moveUci]
+  );
+  const followUpSan = pvSteps.map((s) => s.san);
   let followUpNote = "";
-  if (pvUcis && pvUcis.length > 0) {
-    const sim = new Chess(fen);
-    for (const u of pvUcis.slice(0, 6)) {
-      const m = tryPlayUci(sim, u);
-      if (!m) break;
-      followUpSan.push(m.san);
+  if (followUpSan.length >= 3) {
+    const oppReply = followUpSan[1];
+    const ourNext = followUpSan[2];
+    if (goalTags.length === 0 || (goalTags.length < 3 && !moved.captured && !after.isCheck())) {
+      goalTags.push("Prep move");
     }
-    if (followUpSan.length >= 3) {
-      const oppReply = followUpSan[1];
-      const ourNext = followUpSan[2];
-      if (goalTags.length === 0 || (goalTags.length < 3 && !moved.captured && !after.isCheck())) {
-        goalTags.push("Prep move");
-      }
-      followUpNote = `Sets up ${ourNext} after ${oppStr}'s best reply ${oppReply} (${followUpSan.slice(0, 5).join(" ")}).`;
-    }
-  } else {
-    followUpSan.push(moved.san);
+    followUpNote = `Sets up ${ourNext} after ${oppStr}'s best reply ${oppReply} (${followUpSan.slice(0, 5).join(" ")}).`;
   }
 
   if (goalTags.length === 0) goalTags.push("Improve position");
@@ -835,6 +869,9 @@ export function analyzeCandidateMove(
     rationale: reasons.slice(0, 3).join(" "),
     follow_up_san: followUpSan,
     follow_up_note: followUpNote,
+    pv_steps: pvSteps,
+    line_payoff: linePayoff,
+    stops_threat: stopsThreat,
   };
 }
 
@@ -868,9 +905,23 @@ export function compareCandidates(
       else diffLabel = `${diffPawns.toFixed(2)} pawns much worse`;
     }
 
+    // Concrete Move-B Refutation (opponent's exact best reply from Stockfish PV!)
+    let refutation: RefutationInfo | null = null;
+    if (alt.pv_steps && alt.pv_steps.length >= 2) {
+      const oppReply = alt.pv_steps[1];
+      refutation = {
+        reply_uci: oppReply.uci,
+        reply_san: oppReply.san,
+        reply_reason: oppReply.annotation,
+        steps: alt.pv_steps.slice(0, 4),
+      };
+    }
+
     let summary: string;
     if (diffPawns !== null && diffPawns <= 0.15) {
       summary = `${alt.san} (${alt.eval_display}) is virtually equal to ${best.san} (${best.eval_display}). ${alt.headline} Pick ${best.san} if you prefer ${uniqueBest.slice(0, 2).join(" & ").toLowerCase() || "cleaner activity"}.`;
+    } else if (refutation && diffPawns !== null && diffPawns >= 0.4) {
+      summary = `After ${alt.san} (${alt.eval_display}), opponent replies ${refutation.reply_san} (${lowerFirst(refutation.reply_reason.replace(/\.$/, ""))}). ${best.san} (${best.eval_display}) is stronger because it ${lowerFirst(bestStrength)}.`;
     } else if (bestTags.has("Win material") && !altTags.has("Win material")) {
       summary = `${alt.san} (${alt.eval_display}) is playable (${lowerFirst(altTrait)}), but ${best.san} (${best.eval_display}) is clearly better because it ${lowerFirst(bestStrength)}.`;
     } else if (bestTags.has("Break center") && !altTags.has("Break center")) {
@@ -892,6 +943,7 @@ export function compareCandidates(
       diff_label: diffLabel,
       alt_tags: alt.goal_tags,
       summary,
+      refutation,
       queen_note: queenParsed?.move_mentions?.[alt.san] ?? null,
     };
   });
@@ -1028,6 +1080,7 @@ export function buildLocalCoachReport(params: {
   prevBestUci?: string | null;
   secondBestMoverCp?: number | null;
   queenParsed?: QueenParsedAnalysis | null;
+  nullMoveThreat?: NullMoveThreatResult | null;
 }): CoachReport {
   const {
     fen,
@@ -1040,9 +1093,13 @@ export function buildLocalCoachReport(params: {
     prevBestUci = null,
     secondBestMoverCp = null,
     queenParsed = null,
+    nullMoveThreat = null,
   } = params;
 
   const board = new Chess(fen);
+  const currentMoverCp = pvs[0]?.cp ?? null;
+  const threat = buildThreatInfo(fen, currentMoverCp, nullMoveThreat);
+
   const gameState = analyzeGameState({
     fen,
     prevFen,
@@ -1053,13 +1110,14 @@ export function buildLocalCoachReport(params: {
     prevBestUci,
     secondBestMoverCp,
   });
+  gameState.threat = threat;
 
   const candidates = pvs.slice(0, 3).map((pv) =>
-    analyzeCandidateMove(fen, pv.move, pv.pv, pv.cp, pv.mate)
+    analyzeCandidateMove(fen, pv.move, pv.pv, pv.cp, pv.mate, threat)
   );
 
   if (candidates.length === 0 && queenParsed?.best_move_uci) {
-    candidates.push(analyzeCandidateMove(fen, queenParsed.best_move_uci));
+    candidates.push(analyzeCandidateMove(fen, queenParsed.best_move_uci, undefined, null, null, threat));
   }
 
   const bestMove = candidates[0] ?? null;

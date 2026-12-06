@@ -1284,6 +1284,152 @@ input {
   line-height: 1.45;
 }
 
+/* ---------- Threat, Interactive PV Chain & Refutation Styles ---------- */
+.board-previewing {
+  outline: 2px solid var(--accent-amber);
+  outline-offset: 2px;
+}
+
+.preview-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  margin-bottom: 10px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-amber-soft);
+  border: 1px solid rgba(230, 168, 60, 0.35);
+  font-size: 0.78rem;
+  color: var(--text-primary);
+}
+
+.preview-banner strong {
+  color: var(--accent-amber);
+  font-family: var(--font-mono);
+}
+
+.threat-callout {
+  margin-top: 10px;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  background: var(--semantic-red-soft);
+  border-left: 3px solid var(--semantic-red);
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+  line-height: 1.45;
+  cursor: default;
+}
+
+.threat-callout-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 3px;
+  font-size: 0.7rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--semantic-red);
+}
+
+.pv-chain-box {
+  margin-top: 10px;
+  padding: 9px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-hairline);
+}
+
+.pv-chain-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 6px;
+  font-size: 0.69rem;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.pv-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.pv-pill {
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  font-weight: 600;
+  padding: 3px 7px;
+  border-radius: 5px;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.pv-pill:hover,
+.pv-pill.active {
+  background: var(--accent-amber);
+  border-color: var(--accent-amber);
+  color: #111317;
+}
+
+.pv-pill.reply {
+  border-color: rgba(248, 113, 113, 0.35);
+}
+
+.pv-pill.reply:hover,
+.pv-pill.reply.active {
+  background: var(--semantic-red);
+  border-color: var(--semantic-red);
+  color: #111317;
+}
+
+.pv-step-note {
+  margin: 7px 0 0;
+  font-size: 0.76rem;
+  color: var(--text-primary);
+  line-height: 1.42;
+}
+
+.pv-step-note strong {
+  font-family: var(--font-mono);
+  color: var(--accent-amber);
+  margin-right: 4px;
+}
+
+.pv-payoff {
+  margin: 6px 0 0;
+  font-size: 0.73rem;
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+
+.refutation-box {
+  margin-top: 7px;
+  padding-top: 7px;
+  border-top: 1px dashed var(--border-hairline);
+}
+
+.scan-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
 .app-footer {
   font-size: 0.72rem;
   color: var(--text-muted);

@@ -8,7 +8,7 @@ import { Gate } from "./components/Gate";
 import { MovesList } from "./components/MovesList";
 import { MoveStrip, type MovePairRow } from "./components/MoveStrip";
 import { QueenPanel } from "./components/QueenPanel";
-import { buildLocalCoachReport } from "./lib/chessCoach";
+import { buildLocalCoachReport, classifyMove } from "./lib/chessCoach";
 import { DEMO_SCENARIOS } from "./lib/gameImport";
 import {
   LEGACY_MODAL_ENDPOINT,
@@ -19,7 +19,7 @@ import {
   subscribeBridgeRelay,
   subscribeStatusRelay,
 } from "./lib/queenBridge";
-import { analyzePosition, computeBotMove } from "./lib/stockfish";
+import { analyzeNullMoveThreat, analyzePosition, computeBotMove } from "./lib/stockfish";
 import type {
   BridgeCapabilities,
   CoachApiSettings,
@@ -27,7 +27,9 @@ import type {
   EngineAnalysisResult,
   ImportedGame,
   MoveLabel,
+  NullMoveThreatResult,
   PvLine,
+  PvStep,
 } from "./lib/types";
 
 const START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
@@ -58,7 +60,6 @@ function replayTimeline(tl: TimelineState): ReplayedPosition {
   let lastMove: { from: Square; to: Square } | null = null;
   let lastMoveUci: string | null = null;
 
-  // Replay all moves to compute full SAN list, while snapshotting at cursor
   const full = new Chess(tl.startFen);
   for (const u of tl.ucis) {
     try {
@@ -94,7 +95,7 @@ function replayTimeline(tl: TimelineState): ReplayedPosition {
 
   const fen = g.fen();
   const prevFen = fens.length >= 2 ? fens[fens.length - 2] : null;
-  const historyFens = fens.slice(0, -1); // chronological prior FENs excluding current FEN
+  const historyFens = fens.slice(0, -1);
 
   return {
     game: g,
@@ -108,7 +109,10 @@ function replayTimeline(tl: TimelineState): ReplayedPosition {
   };
 }
 
-function topEvalWhite(fen: string, res: EngineAnalysisResult | undefined): { cp: number | null; mate: number | null } {
+function topEvalWhite(
+  fen: string,
+  res: EngineAnalysisResult | undefined
+): { cp: number | null; mate: number | null } {
   if (!res || res.pvs.length === 0) return { cp: null, mate: null };
   const turn = fen.split(" ")[1];
   const top = res.pvs[0];
@@ -135,6 +139,19 @@ export function App() {
   const [fenError, setFenError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<"ai" | "moves" | "games" | "queen">("ai");
   const [hoverMoveUci, setHoverMoveUci] = useState<string | null>(null);
+  const [hoverThreatUci, setHoverThreatUci] = useState<string | null>(null);
+
+  // Interactive PV / Refutation board preview state
+  const [hoverPvStep, setHoverPvStep] = useState<PvStep | null>(null);
+  const [pinnedPvStep, setPinnedPvStep] = useState<PvStep | null>(null);
+  const activePreviewStep = hoverPvStep ?? pinnedPvStep;
+
+  // Clear preview whenever user changes position
+  useEffect(() => {
+    setHoverPvStep(null);
+    setPinnedPvStep(null);
+    setHoverThreatUci(null);
+  }, [pos.fen]);
 
   // Mode & engine state
   const [mode, setMode] = useState<"pvp" | "bot">("pvp");
@@ -151,8 +168,14 @@ export function App() {
   const [coachReport, setCoachReport] = useState<CoachReport | null>(null);
   const [plyBadges, setPlyBadges] = useState<Map<number, { label: MoveLabel; tone: string }>>(new Map());
 
+  // Full-game fast turning-point scanner state
+  const [scanningGame, setScanningGame] = useState(false);
+  const [scanProgress, setScanProgress] = useState<{ done: number; total: number } | null>(null);
+  const scanAbortRef = useRef<AbortController | null>(null);
+
   // Caches
   const evalCacheRef = useRef<Map<string, EngineAnalysisResult>>(new Map());
+  const threatCacheRef = useRef<Map<string, NullMoveThreatResult | null>>(new Map());
   const queenReportCacheRef = useRef<Map<string, CoachReport>>(new Map());
   const engineBrokenRef = useRef(false);
 
@@ -174,7 +197,6 @@ export function App() {
   const blacklistRef = useRef<Set<string>>(new Set());
   const pingFailsRef = useRef(0);
 
-  // Optional browser synthesizer settings (stored only in localStorage)
   const [browserApi, setBrowserApi] = useState<CoachApiSettings>(() => ({
     apiUrl: localStorage.getItem("queen-coach-api-url") ?? "",
     apiKey: localStorage.getItem("queen-coach-api-key") ?? "",
@@ -292,7 +314,7 @@ export function App() {
     return () => clearInterval(timer);
   }, [relay.url]);
 
-  // Core analysis effect: Stockfish MultiPV -> Instant 3-Section Grounded Coach -> Single Queen 4B Enrichment
+  // Core analysis effect: Stockfish MultiPV -> Null-Move Threat -> Causal 3-Section Coach -> Single Queen 4B Pass
   useEffect(() => {
     if (engineBrokenRef.current) return;
     let cancelled = false;
@@ -302,18 +324,16 @@ export function App() {
       try {
         setEngineState((s) => (s === "off" ? "boot" : "thinking"));
 
-        // If we jumped directly to a position with a previous FEN not yet evaluated (e.g. Demo load),
-        // quickly evaluate prevFen so move verdict & eval swing are 100% accurate!
         let prevRes = pos.prevFen ? evalCacheRef.current.get(pos.prevFen) : undefined;
         if (pos.prevFen && !prevRes) {
-          prevRes = await analyzePosition(pos.prevFen, 420, 3);
+          prevRes = await analyzePosition(pos.prevFen, 380, 3);
           if (cancelled) return;
           evalCacheRef.current.set(pos.prevFen, prevRes);
         }
 
         let currRes = evalCacheRef.current.get(pos.fen);
         if (!currRes) {
-          currRes = await analyzePosition(pos.fen, 900, 3);
+          currRes = await analyzePosition(pos.fen, 850, 3);
           if (cancelled) return;
           evalCacheRef.current.set(pos.fen, currRes);
         }
@@ -330,11 +350,14 @@ export function App() {
         const prevBestUci = prevRes?.pvs[0]?.move ?? null;
         const secondBestMoverCp = prevRes?.pvs[1]?.cp ?? null;
 
-        // 1) Instant grounded 3-section coaching report (0ms wait!)
+        // 1) Instant grounded report (using cached threat if available)
         const cacheKey = `${pos.fen}|${pos.lastMoveUci ?? ""}`;
         const cachedQueenReport = queenReportCacheRef.current.get(cacheKey);
+        let nullThreat: NullMoveThreatResult | null = threatCacheRef.current.has(pos.fen)
+          ? threatCacheRef.current.get(pos.fen) ?? null
+          : null;
 
-        const instantReport =
+        const baseReport =
           cachedQueenReport ??
           buildLocalCoachReport({
             fen: pos.fen,
@@ -346,13 +369,13 @@ export function App() {
             currMateWhite: currEval.mate,
             prevBestUci,
             secondBestMoverCp,
+            nullMoveThreat: nullThreat,
           });
 
-        setCoachReport(instantReport);
+        setCoachReport(baseReport);
 
-        // Save classification badge for MoveStrip / MovesList
-        if (timeline.cursor > 0 && instantReport.game_state.classification) {
-          const cls = instantReport.game_state.classification;
+        if (timeline.cursor > 0 && baseReport.game_state.classification) {
+          const cls = baseReport.game_state.classification;
           setPlyBadges((prev) => {
             const next = new Map(prev);
             next.set(timeline.cursor, { label: cls.label, tone: cls.tone });
@@ -360,7 +383,30 @@ export function App() {
           });
         }
 
-        // 2) Single debounced Queen 4B enrichment (no 3x prefetch flood, no custom prompt poisoning!)
+        // 2) Fast Null-Move Threat Probe (~220ms) to expose opponent threats & prophylaxis
+        if (!threatCacheRef.current.has(pos.fen)) {
+          nullThreat = await analyzeNullMoveThreat(pos.fen, 220);
+          if (cancelled) return;
+          threatCacheRef.current.set(pos.fen, nullThreat);
+
+          if (!cachedQueenReport && nullThreat) {
+            const withThreat = buildLocalCoachReport({
+              fen: pos.fen,
+              pvs: currRes.pvs,
+              prevFen: pos.prevFen,
+              lastMoveUci: pos.lastMoveUci,
+              prevEvalCpWhite: prevEval.cp,
+              currEvalCpWhite: currEval.cp,
+              currMateWhite: currEval.mate,
+              prevBestUci,
+              secondBestMoverCp,
+              nullMoveThreat: nullThreat,
+            });
+            setCoachReport(withThreat);
+          }
+        }
+
+        // 3) Single debounced Queen 4B enrichment (native prompt + history, zero flooding)
         setQueenError(null);
         if (!cachedQueenReport && capabilities?.ok && queenLiveEnabled) {
           await new Promise((r) => setTimeout(r, 220));
@@ -379,6 +425,7 @@ export function App() {
             currMateWhite: currEval.mate,
             prevBestUci,
             secondBestMoverCp,
+            nullMoveThreat: nullThreat,
             browserApiSettings: browserApi,
             signal: queenAbort.signal,
           });
@@ -413,7 +460,102 @@ export function App() {
       queenAbort.abort();
       setQueenThinking(false);
     };
-  }, [pos.fen, pos.prevFen, pos.lastMoveUci, timeline.cursor, capabilities?.ok, capabilities?.hasCoach, queenLiveEnabled, browserApi]);
+  }, [
+    pos.fen,
+    pos.prevFen,
+    pos.lastMoveUci,
+    timeline.cursor,
+    capabilities?.ok,
+    capabilities?.hasCoach,
+    queenLiveEnabled,
+    browserApi,
+  ]);
+
+  // Fast Full-Game Turning-Point Scan (130ms/ply Stockfish scan for mistakes/blunders!)
+  const handleScanTurningPoints = useCallback(async () => {
+    if (timeline.ucis.length === 0 || scanningGame) return;
+    scanAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    scanAbortRef.current = ctrl;
+    setScanningGame(true);
+
+    const g = new Chess(timeline.startFen);
+    const fens: string[] = [g.fen()];
+    for (const u of timeline.ucis) {
+      try {
+        const m = g.move({
+          from: u.slice(0, 2) as Square,
+          to: u.slice(2, 4) as Square,
+          promotion: u.length > 4 ? u[4] : "q",
+        });
+        if (!m) break;
+        fens.push(g.fen());
+      } catch {
+        break;
+      }
+    }
+
+    const total = fens.length - 1;
+    setScanProgress({ done: 0, total });
+
+    try {
+      let prevRes = evalCacheRef.current.get(fens[0]);
+      if (!prevRes) {
+        prevRes = await analyzePosition(fens[0], 130, 2);
+        evalCacheRef.current.set(fens[0], prevRes);
+      }
+
+      for (let ply = 1; ply <= total; ply++) {
+        if (ctrl.signal.aborted) break;
+        let currRes = evalCacheRef.current.get(fens[ply]);
+        if (!currRes) {
+          currRes = await analyzePosition(fens[ply], 130, 2);
+          if (ctrl.signal.aborted) break;
+          evalCacheRef.current.set(fens[ply], currRes);
+        }
+
+        const prevTurn = fens[ply - 1].split(" ")[1];
+        const prevEvalW = topEvalWhite(fens[ply - 1], prevRes).cp;
+        const currEvalW = topEvalWhite(fens[ply], currRes).cp;
+        const prevMoverCp = prevEvalW !== null ? (prevTurn === "w" ? prevEvalW : -prevEvalW) : null;
+        const afterMoverCp = currEvalW !== null ? (prevTurn === "w" ? currEvalW : -currEvalW) : null;
+        const cls = classifyMove(
+          timeline.ucis[ply - 1],
+          prevRes.pvs[0]?.move ?? null,
+          prevMoverCp,
+          afterMoverCp,
+          prevRes.pvs[1]?.cp ?? null
+        );
+
+        setPlyBadges((prev) => {
+          const next = new Map(prev);
+          next.set(ply, { label: cls.label, tone: cls.tone });
+          return next;
+        });
+        setScanProgress({ done: ply, total });
+        prevRes = currRes;
+      }
+    } finally {
+      setScanningGame(false);
+    }
+  }, [timeline.startFen, timeline.ucis, scanningGame]);
+
+  const turningPointPlies = useMemo(() => {
+    const out: number[] = [];
+    for (const [ply, badge] of plyBadges.entries()) {
+      if (badge.label === "blunder" || badge.label === "mistake" || badge.label === "inaccuracy") {
+        out.push(ply);
+      }
+    }
+    return out.sort((a, b) => a - b);
+  }, [plyBadges]);
+
+  const jumpNextTurningPoint = useCallback(() => {
+    if (turningPointPlies.length === 0) return;
+    const next = turningPointPlies.find((p) => p > timeline.cursor) ?? turningPointPlies[0];
+    setSelected(null);
+    setTimeline((prev) => ({ ...prev, cursor: next }));
+  }, [turningPointPlies, timeline.cursor]);
 
   // Stockfish Bot reply when in bot mode
   useEffect(() => {
@@ -464,6 +606,8 @@ export function App() {
       }
       setSelected(null);
       setHoverMoveUci(null);
+      setHoverPvStep(null);
+      setPinnedPvStep(null);
       setTimeline((prev) => {
         const nextUcis = [...prev.ucis.slice(0, prev.cursor), uci];
         return {
@@ -479,6 +623,10 @@ export function App() {
 
   const onSquareClick = useCallback(
     (sq: Square) => {
+      if (pinnedPvStep) {
+        setPinnedPvStep(null);
+        return;
+      }
       const piece = pos.game.get(sq);
       if (selected) {
         const legal = pos.game.moves({ square: selected, verbose: true });
@@ -495,7 +643,7 @@ export function App() {
         setSelected(null);
       }
     },
-    [pos.game, selected, playUci]
+    [pos.game, selected, playUci, pinnedPvStep]
   );
 
   const legalTargets = useMemo(() => {
@@ -503,15 +651,54 @@ export function App() {
     return pos.game.moves({ square: selected, verbose: true }).map((m) => m.to);
   }, [pos.game, selected]);
 
-  const checkSquare = useMemo<Square | null>(() => {
-    if (!pos.game.isCheck()) return null;
-    for (const row of pos.board) {
-      for (const cell of row) {
-        if (cell && cell.type === "k" && cell.color === pos.game.turn()) return cell.square;
+  // Display board: either live position OR hovered/pinned future PV/refutation board!
+  const displayedPosition = useMemo(() => {
+    if (!activePreviewStep) {
+      let chk: Square | null = null;
+      if (pos.game.isCheck()) {
+        for (const row of pos.board) {
+          for (const cell of row) {
+            if (cell && cell.type === "k" && cell.color === pos.game.turn()) chk = cell.square;
+          }
+        }
       }
+      return {
+        board: pos.board,
+        lastMove: pos.lastMove,
+        checkSquare: chk,
+        isPreviewing: false,
+      };
     }
-    return null;
-  }, [pos.game, pos.board]);
+
+    try {
+      const pg = new Chess(activePreviewStep.fen_after);
+      const pBoard = pg.board() as (BoardCell | null)[][];
+      let chk: Square | null = null;
+      if (pg.isCheck()) {
+        for (const row of pBoard) {
+          for (const cell of row) {
+            if (cell && cell.type === "k" && cell.color === pg.turn()) chk = cell.square;
+          }
+        }
+      }
+      return {
+        board: pBoard,
+        lastMove: {
+          from: activePreviewStep.from as Square,
+          to: activePreviewStep.to as Square,
+        },
+        checkSquare: chk,
+        isPreviewing: true,
+      };
+    } catch {
+      return {
+        board: pos.board,
+        lastMove: pos.lastMove,
+        checkSquare: null,
+        isPreviewing: false,
+      };
+    }
+  }, [activePreviewStep, pos.board, pos.game, pos.lastMove]);
 
   const handleUndo = useCallback(() => {
     setSelected(null);
@@ -545,19 +732,22 @@ export function App() {
     }));
   }, []);
 
-  // Keyboard arrow navigation
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA") return;
-      if (e.key === "ArrowLeft") handlePrev();
+      if (e.key === "Escape" && pinnedPvStep) setPinnedPvStep(null);
+      else if (e.key === "ArrowLeft") handlePrev();
       else if (e.key === "ArrowRight") handleNext();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [handlePrev, handleNext]);
+  }, [handlePrev, handleNext, pinnedPvStep]);
 
   const handleReset = useCallback(() => {
+    scanAbortRef.current?.abort();
+    setScanningGame(false);
+    setScanProgress(null);
     setSelected(null);
     setFenError(null);
     setFenInput("");
@@ -576,6 +766,9 @@ export function App() {
     if (!trimmed) return;
     try {
       const check = new Chess(trimmed);
+      scanAbortRef.current?.abort();
+      setScanningGame(false);
+      setScanProgress(null);
       setFenError(null);
       setSelected(null);
       setPlyBadges(new Map());
@@ -598,6 +791,9 @@ export function App() {
       const verbose = parsed.history({ verbose: true });
       const ucis = verbose.map((m) => `${m.from}${m.to}${m.promotion ?? ""}`);
       if (ucis.length === 0) return;
+      scanAbortRef.current?.abort();
+      setScanningGame(false);
+      setScanProgress(null);
       setSelected(null);
       setFenError(null);
       setPlyBadges(new Map());
@@ -665,7 +861,7 @@ export function App() {
           </header>
 
           <div className="workspace-grid">
-            {/* LEFT COLUMN: Move Strip + Board */}
+            {/* LEFT COLUMN: Move Strip + Turning-Point Scanner + Board */}
             <div className="left-column">
               <MoveStrip
                 pairs={pairs}
@@ -677,10 +873,38 @@ export function App() {
                 canNext={timeline.cursor < timeline.ucis.length}
               />
 
-              {timeline.reviewLabel && (
-                <div className="review-banner">
-                  Loaded: <strong>{timeline.reviewLabel}</strong> — use ◀ ▶ or click any move to
-                  inspect every ply.
+              {timeline.ucis.length >= 4 && (
+                <div className="scan-bar">
+                  <span>
+                    {scanningGame && scanProgress
+                      ? `Scanning game for turning points… ${scanProgress.done}/${scanProgress.total} plies`
+                      : turningPointPlies.length > 0
+                        ? `Found ${turningPointPlies.length} turning point${turningPointPlies.length > 1 ? "s" : ""} (?! / ? / ??)`
+                        : timeline.reviewLabel
+                          ? `Loaded: ${timeline.reviewLabel}`
+                          : `${timeline.ucis.length} plies played`}
+                  </span>
+                  <div className="toolbar-group">
+                    <button
+                      id="scan-turning-points-btn"
+                      type="button"
+                      className="btn btn-xs"
+                      disabled={scanningGame}
+                      onClick={handleScanTurningPoints}
+                    >
+                      {scanningGame ? "Scanning…" : "Scan turning points"}
+                    </button>
+                    {turningPointPlies.length > 0 && (
+                      <button
+                        id="next-mistake-btn"
+                        type="button"
+                        className="btn btn-xs btn-primary"
+                        onClick={jumpNextTurningPoint}
+                      >
+                        Next mistake →
+                      </button>
+                    )}
+                  </div>
                 </div>
               )}
 
@@ -690,18 +914,39 @@ export function App() {
                   <span className={statusClass}>{statusText}</span>
                 </div>
 
+                {activePreviewStep && (
+                  <div className="preview-banner" id="pv-preview-banner">
+                    <span>
+                      Previewing +{activePreviewStep.ply_offset} ply:{" "}
+                      <strong>{activePreviewStep.move_label}</strong> — {activePreviewStep.annotation}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-xs"
+                      onClick={() => {
+                        setHoverPvStep(null);
+                        setPinnedPvStep(null);
+                      }}
+                    >
+                      Reset
+                    </button>
+                  </div>
+                )}
+
                 <div className="board-stage">
                   <EvalBar cpWhite={cpWhite} mateWhite={mateWhite} />
                   <ChessBoard
-                    board={pos.board}
+                    board={displayedPosition.board}
                     orientation={orientation}
                     selected={selected}
                     legalTargets={legalTargets}
-                    lastMove={pos.lastMove}
-                    checkSquare={checkSquare}
+                    lastMove={displayedPosition.lastMove}
+                    checkSquare={displayedPosition.checkSquare}
                     pvs={pvs}
                     arrowsOn={arrowsOn}
                     hoverMoveUci={hoverMoveUci}
+                    threatMoveUci={hoverThreatUci}
+                    isPreviewing={displayedPosition.isPreviewing}
                     onSquareClick={onSquareClick}
                   />
                 </div>
@@ -823,6 +1068,11 @@ export function App() {
                   }}
                   onPlayUci={playUci}
                   onHoverMove={setHoverMoveUci}
+                  onHoverThreat={setHoverThreatUci}
+                  activePreviewStep={activePreviewStep}
+                  pinnedPreviewStep={pinnedPvStep}
+                  onHoverPvStep={setHoverPvStep}
+                  onPinPvStep={setPinnedPvStep}
                 />
               )}
 
@@ -852,9 +1102,8 @@ export function App() {
           </div>
 
           <footer className="app-footer">
-            Grounded game-state facts &amp; evaluations come from chess.js + Stockfish 19 in your
-            browser; Queen 4B runs natively on your Colab GPU with full history and zero prompt
-            poisoning.
+            Grounded game-state facts, null-move threats, causal PV steps &amp; evaluations come
+            from chess.js + Stockfish 19 in your browser; Queen 4B runs natively on your Colab GPU.
           </footer>
         </div>
       </div>

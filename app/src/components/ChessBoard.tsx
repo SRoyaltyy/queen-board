@@ -43,6 +43,8 @@ export function ChessBoard({
   pvs,
   arrowsOn,
   hoverMoveUci,
+  threatMoveUci,
+  isPreviewing,
   onSquareClick,
 }: {
   board: (BoardCell | null)[][];
@@ -54,6 +56,8 @@ export function ChessBoard({
   pvs: PvLine[];
   arrowsOn: boolean;
   hoverMoveUci: string | null;
+  threatMoveUci: string | null;
+  isPreviewing: boolean;
   onSquareClick: (sq: Square) => void;
 }) {
   const ranks = orientation === "white" ? [0, 1, 2, 3, 4, 5, 6, 7] : [7, 6, 5, 4, 3, 2, 1, 0];
@@ -61,17 +65,17 @@ export function ChessBoard({
   const targetSet = new Set(legalTargets);
 
   return (
-    <div className="board-wrapper" id="chess-board">
+    <div className={`board-wrapper ${isPreviewing ? "board-previewing" : ""}`} id="chess-board">
       <div className="chess-grid">
         {ranks.map((rIdx, rowVisual) =>
           files.map((fIdx, colVisual) => {
             const sq = `${"abcdefgh"[fIdx]}${8 - rIdx}` as Square;
             const piece = board[rIdx]?.[fIdx] ?? null;
             const isLight = (rIdx + fIdx) % 2 === 0;
-            const isSelected = selected === sq;
+            const isSelected = !isPreviewing && selected === sq;
             const isLast = lastMove?.from === sq || lastMove?.to === sq;
             const isCheck = checkSquare === sq;
-            const isTarget = targetSet.has(sq);
+            const isTarget = !isPreviewing && targetSet.has(sq);
 
             const cls = [
               "square",
@@ -112,7 +116,7 @@ export function ChessBoard({
         )}
       </div>
 
-      {(arrowsOn || hoverMoveUci) && (
+      {!isPreviewing && (arrowsOn || hoverMoveUci || threatMoveUci) && (
         <div className="arrows-overlay">
           <svg viewBox="0 0 800 800" style={{ width: "100%", height: "100%" }}>
             <defs>
@@ -141,6 +145,17 @@ export function ChessBoard({
               >
                 <path d="M2,2 L40,16 L2,30 Z" fill="#e6a83c" opacity="0.92" />
               </marker>
+              <marker
+                id="arrow-head-threat"
+                markerWidth="44"
+                markerHeight="32"
+                refX="37"
+                refY="16"
+                orient="auto"
+                markerUnits="userSpaceOnUse"
+              >
+                <path d="M2,2 L40,16 L2,30 Z" fill="#f87171" opacity="0.92" />
+              </marker>
             </defs>
 
             {arrowsOn &&
@@ -157,12 +172,31 @@ export function ChessBoard({
                     y2={b.y}
                     stroke={ARROW_COLORS[idx]}
                     strokeWidth={[17, 12, 9][idx]}
-                    strokeOpacity={hoverMoveUci ? 0.2 : 0.56 - idx * 0.08}
+                    strokeOpacity={hoverMoveUci || threatMoveUci ? 0.18 : 0.56 - idx * 0.08}
                     strokeLinecap="round"
                     markerEnd={`url(#arrow-head-${idx})`}
                   />
                 );
               })}
+
+            {threatMoveUci && threatMoveUci.length >= 4 && (() => {
+              const a = squareCenter(threatMoveUci.slice(0, 2), orientation);
+              const b = squareCenter(threatMoveUci.slice(2, 4), orientation);
+              return (
+                <line
+                  x1={a.x}
+                  y1={a.y}
+                  x2={b.x}
+                  y2={b.y}
+                  stroke="#f87171"
+                  strokeWidth={18}
+                  strokeDasharray="24 16"
+                  strokeOpacity={0.92}
+                  strokeLinecap="round"
+                  markerEnd="url(#arrow-head-threat)"
+                />
+              );
+            })()}
 
             {hoverMoveUci && hoverMoveUci.length >= 4 && (() => {
               const a = squareCenter(hoverMoveUci.slice(0, 2), orientation);

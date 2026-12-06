@@ -371,11 +371,26 @@ export async function fetchGroundedCoaching(params: {
   currMateWhite?: number | null;
   prevBestUci?: string | null;
   secondBestMoverCp?: number | null;
+  nullMoveThreat?: import("./types").NullMoveThreatResult | null;
   browserApiSettings?: CoachApiSettings;
   signal?: AbortSignal;
 }): Promise<{ ok: boolean; report?: CoachReport; error?: string }> {
   const base = cleanBase(params.endpoint);
   if (!base) return { ok: false, error: "No Queen endpoint" };
+
+  // Build local causal report baseline so pv_steps, line_payoff, threat, and refutations are always preserved
+  const localBaseline = buildLocalCoachReport({
+    fen: params.fen,
+    pvs: params.pvs,
+    prevFen: params.prevFen,
+    lastMoveUci: params.lastMoveUci,
+    prevEvalCpWhite: params.prevEvalCpWhite,
+    currEvalCpWhite: params.currEvalCpWhite,
+    currMateWhite: params.currMateWhite,
+    prevBestUci: params.prevBestUci,
+    secondBestMoverCp: params.secondBestMoverCp,
+    nullMoveThreat: params.nullMoveThreat ?? null,
+  });
 
   // Prefer the upgraded /coach endpoint when available
   if (params.hasCoachEndpoint) {
@@ -410,6 +425,17 @@ export async function fetchGroundedCoaching(params: {
 
       if (res.ok) {
         let report = (await res.json()) as CoachReport;
+        // Merge rich client-side causal PV steps, threat & refutation lines into bridge response
+        report.game_state.threat = report.game_state.threat ?? localBaseline.game_state.threat;
+        if (report.best_move && localBaseline.best_move) {
+          report.best_move.pv_steps = report.best_move.pv_steps ?? localBaseline.best_move.pv_steps;
+          report.best_move.line_payoff = report.best_move.line_payoff ?? localBaseline.best_move.line_payoff;
+          report.best_move.stops_threat = report.best_move.stops_threat ?? localBaseline.best_move.stops_threat;
+        }
+        report.comparisons = report.comparisons.map((c, idx) => ({
+          ...c,
+          refutation: c.refutation ?? localBaseline.comparisons[idx]?.refutation ?? null,
+        }));
         if (params.browserApiSettings?.apiKey && report.synthesizer === "grounded-wrapper") {
           report = await polishWithBrowserApi(report, params.browserApiSettings, params.signal);
         }
@@ -446,6 +472,7 @@ export async function fetchGroundedCoaching(params: {
     prevBestUci: params.prevBestUci,
     secondBestMoverCp: params.secondBestMoverCp,
     queenParsed: qRes.parsed ?? null,
+    nullMoveThreat: params.nullMoveThreat ?? null,
   });
 
   if (params.browserApiSettings?.apiKey) {

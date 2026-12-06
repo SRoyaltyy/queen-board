@@ -22,6 +22,40 @@ export interface EngineAnalysisResult {
   depth: number;
 }
 
+export interface NullMoveThreatResult {
+  uci: string;
+  pv: string[];
+  cpOpp: number;
+  mateOpp: number | null;
+}
+
+export interface ThreatInfo {
+  uci: string;
+  san: string;
+  pv_san: string[];
+  cp_swing: number;
+  mate_in: number | null;
+  summary: string;
+}
+
+export interface PvStep {
+  ply_offset: number;
+  move_label: string;
+  uci: string;
+  san: string;
+  fen_after: string;
+  from: string;
+  to: string;
+  annotation: string;
+}
+
+export interface RefutationInfo {
+  reply_uci: string;
+  reply_san: string;
+  reply_reason: string;
+  steps: PvStep[];
+}
+
 export interface MoveClassification {
   label: MoveLabel;
   tone: string;
@@ -39,6 +73,7 @@ export interface GameStateAnalysis {
   eval_after: string;
   tags: string[];
   bullets: string[];
+  threat?: ThreatInfo | null;
 }
 
 export interface CandidateAnalysis {
@@ -52,6 +87,9 @@ export interface CandidateAnalysis {
   rationale: string;
   follow_up_san: string[];
   follow_up_note: string;
+  pv_steps?: PvStep[];
+  line_payoff?: string;
+  stops_threat?: boolean;
   queen_agrees?: boolean;
   queen_best_san?: string | null;
   queen_insight?: string | null;
@@ -67,6 +105,7 @@ export interface MoveComparison {
   diff_label: string;
   alt_tags: string[];
   summary: string;
+  refutation?: RefutationInfo | null;
   queen_note?: string | null;
 }
 
@@ -101,18 +140,6 @@ export interface CoachReport {
   queen_analysis: QueenParsedAnalysis | null;
   synthesizer: string;
   queen_error?: string;
-}
-
-export interface PlyRecord {
-  ply: number;
-  san: string;
-  uci: string;
-  color: "White" | "Black";
-  fenBefore: string;
-  fenAfter: string;
-  label?: MoveLabel;
-  tone?: string;
-  cpLoss?: number;
 }
 
 export interface ImportedGame {

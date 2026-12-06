@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { expectedWinrate, formatEvalWhite } from "../lib/chessCoach";
-import type { CoachReport, MoveLabel } from "../lib/types";
+import type { CoachReport, MoveLabel, PvStep } from "../lib/types";
 
 const DANGER_TAGS = new Set([
   "Lost castling",
@@ -50,6 +50,11 @@ export function CoachPanel({
   onWakeQueen,
   onPlayUci,
   onHoverMove,
+  onHoverThreat,
+  activePreviewStep,
+  pinnedPreviewStep,
+  onHoverPvStep,
+  onPinPvStep,
 }: {
   report: CoachReport | null;
   cpWhite: number | null;
@@ -74,6 +79,11 @@ export function CoachPanel({
   onWakeQueen: () => void;
   onPlayUci: (uci: string) => void;
   onHoverMove: (uci: string | null) => void;
+  onHoverThreat: (uci: string | null) => void;
+  activePreviewStep: PvStep | null;
+  pinnedPreviewStep: PvStep | null;
+  onHoverPvStep: (step: PvStep | null) => void;
+  onPinPvStep: (step: PvStep | null) => void;
 }) {
   const [elapsedSec, setElapsedSec] = useState(0);
   useEffect(() => {
@@ -87,6 +97,7 @@ export function CoachPanel({
     }, 1000);
     return () => clearInterval(id);
   }, [queenThinking]);
+
   const waking = Boolean(queenStatus && queenStatusFresh && !/offline/i.test(queenStatus));
   const wakeBusy = /provisioning|installing|loading|opening|reconnecting|repair/i.test(queenStatus);
 
@@ -117,6 +128,12 @@ export function CoachPanel({
   const comparisons = report?.comparisons ?? [];
   const missed = report?.missed_opportunity ?? null;
   const qAnalysis = report?.queen_analysis ?? null;
+
+  const bestPvSteps = best?.pv_steps ?? [];
+  const activeBestStep =
+    (activePreviewStep && bestPvSteps.find((s) => s.fen_after === activePreviewStep.fen_after)) ??
+    bestPvSteps[0] ??
+    null;
 
   return (
     <section className="panel" aria-label="AI Chess Coach">
@@ -258,6 +275,22 @@ export function CoachPanel({
             </ul>
           )}
 
+          {/* Opponent's Null-Move Threat */}
+          {gs?.threat && (
+            <div
+              className="threat-callout"
+              id="opponent-threat-box"
+              onMouseEnter={() => onHoverThreat(gs.threat!.uci)}
+              onMouseLeave={() => onHoverThreat(null)}
+            >
+              <div className="threat-callout-head">
+                <span>⚠ Threat if ignored: {gs.threat.san}</span>
+                <span>hover to show</span>
+              </div>
+              <div>{gs.threat.summary}</div>
+            </div>
+          )}
+
           {missed && (
             <div className="missed-callout">
               <strong>Better was {missed.best_san}:</strong> {missed.why_better}
@@ -297,7 +330,12 @@ export function CoachPanel({
             {best.goal_tags.length > 0 && (
               <div className="chip-row">
                 {best.goal_tags.map((tag) => (
-                  <span key={tag} className="tag-chip goal">
+                  <span
+                    key={tag}
+                    className={`tag-chip ${
+                      tag === "Fork" || tag === "Pin" || tag === "Stops threat" ? "good" : "goal"
+                    }`}
+                  >
                     {tag}
                   </span>
                 ))}
@@ -306,9 +344,50 @@ export function CoachPanel({
 
             <p className="plan-rationale">{best.rationale}</p>
 
-            {best.follow_up_note && (
-              <div className="pv-strip">
-                <strong>Plan:</strong> {best.follow_up_note}
+            {/* Interactive Annotated Stockfish PV Chain */}
+            {bestPvSteps.length > 0 && (
+              <div className="pv-chain-box" id="pv-chain-box">
+                <div className="pv-chain-head">
+                  <span>Stockfish Line · hover or click to step board</span>
+                  {pinnedPreviewStep && (
+                    <button
+                      type="button"
+                      className="btn btn-xs"
+                      onClick={() => onPinPvStep(null)}
+                    >
+                      Reset board
+                    </button>
+                  )}
+                </div>
+                <div className="pv-pills">
+                  {bestPvSteps.map((step) => {
+                    const isActive = activePreviewStep?.fen_after === step.fen_after;
+                    return (
+                      <button
+                        key={`${step.ply_offset}-${step.uci}`}
+                        type="button"
+                        className={`pv-pill ${isActive ? "active" : ""}`}
+                        onMouseEnter={() => onHoverPvStep(step)}
+                        onMouseLeave={() => onHoverPvStep(null)}
+                        onClick={() =>
+                          onPinPvStep(
+                            pinnedPreviewStep?.fen_after === step.fen_after ? null : step
+                          )
+                        }
+                        title={step.annotation}
+                      >
+                        {step.move_label}
+                      </button>
+                    );
+                  })}
+                </div>
+                {activeBestStep && (
+                  <p className="pv-step-note">
+                    <strong>{activeBestStep.move_label}</strong>
+                    {activeBestStep.annotation}
+                  </p>
+                )}
+                {best.line_payoff && <p className="pv-payoff">{best.line_payoff}</p>}
               </div>
             )}
 
@@ -353,41 +432,84 @@ export function CoachPanel({
               <span className="section-label">
                 <span className="section-num">03</span>Comparing the Options
               </span>
-              <span className="eval-swing">hover to preview</span>
+              <span className="eval-swing">hover line to preview</span>
             </div>
 
             <div className="comparison-list">
-              {comparisons.map((comp, idx) => (
-                <div
-                  key={comp.alt_uci}
-                  className="comparison-item"
-                  onMouseEnter={() => onHoverMove(comp.alt_uci)}
-                  onMouseLeave={() => onHoverMove(null)}
-                >
-                  <div className="comparison-head">
-                    <div className="comparison-left">
-                      <span
-                        className="rank-dot"
-                        style={{ background: idx === 0 ? "#eab308" : "#94a3b8" }}
-                      />
-                      <span className="alt-san">{comp.alt_san}</span>
-                      <span className="alt-eval">{comp.alt_eval}</span>
-                      {comp.diff_label && <span className="diff-pill">{comp.diff_label}</span>}
+              {comparisons.map((comp, idx) => {
+                const refSteps = comp.refutation?.steps ?? [];
+                const activeRefStep =
+                  (activePreviewStep &&
+                    refSteps.find((s) => s.fen_after === activePreviewStep.fen_after)) ??
+                  null;
+
+                return (
+                  <div
+                    key={comp.alt_uci}
+                    className="comparison-item"
+                    onMouseEnter={() => onHoverMove(comp.alt_uci)}
+                    onMouseLeave={() => onHoverMove(null)}
+                  >
+                    <div className="comparison-head">
+                      <div className="comparison-left">
+                        <span
+                          className="rank-dot"
+                          style={{ background: idx === 0 ? "#eab308" : "#94a3b8" }}
+                        />
+                        <span className="alt-san">{comp.alt_san}</span>
+                        <span className="alt-eval">{comp.alt_eval}</span>
+                        {comp.diff_label && <span className="diff-pill">{comp.diff_label}</span>}
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-xs"
+                        onClick={() => onPlayUci(comp.alt_uci)}
+                      >
+                        Play
+                      </button>
                     </div>
-                    <button
-                      type="button"
-                      className="btn btn-xs"
-                      onClick={() => onPlayUci(comp.alt_uci)}
-                    >
-                      Play
-                    </button>
+                    <p className="comparison-text">{comp.summary}</p>
+
+                    {/* Interactive Concrete Refutation Line */}
+                    {refSteps.length >= 2 && (
+                      <div className="refutation-box">
+                        <div className="pv-pills">
+                          {refSteps.map((step, sIdx) => {
+                            const isActive = activePreviewStep?.fen_after === step.fen_after;
+                            return (
+                              <button
+                                key={`${comp.alt_uci}-${step.ply_offset}`}
+                                type="button"
+                                className={`pv-pill ${sIdx === 1 ? "reply" : ""} ${isActive ? "active" : ""}`}
+                                onMouseEnter={() => onHoverPvStep(step)}
+                                onMouseLeave={() => onHoverPvStep(null)}
+                                onClick={() =>
+                                  onPinPvStep(
+                                    pinnedPreviewStep?.fen_after === step.fen_after ? null : step
+                                  )
+                                }
+                                title={step.annotation}
+                              >
+                                {step.move_label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        {activeRefStep && (
+                          <p className="pv-step-note">
+                            <strong>{activeRefStep.move_label}</strong>
+                            {activeRefStep.annotation}
+                          </p>
+                        )}
+                      </div>
+                    )}
+
+                    {comp.queen_note && (
+                      <p className="comparison-queen-note">Queen: {comp.queen_note}</p>
+                    )}
                   </div>
-                  <p className="comparison-text">{comp.summary}</p>
-                  {comp.queen_note && (
-                    <p className="comparison-queen-note">Queen: {comp.queen_note}</p>
-                  )}
-                </div>
-              ))}
+                );
+              })}
             </div>
           </article>
         )}

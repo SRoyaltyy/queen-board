@@ -1,4 +1,5 @@
-import type { EngineAnalysisResult, PvLine } from "./types";
+import { Chess } from "chess.js";
+import type { EngineAnalysisResult, NullMoveThreatResult, PvLine } from "./types";
 
 interface ActiveSearch {
   resolve: (res: EngineAnalysisResult) => void;
@@ -40,7 +41,6 @@ function handleMessage(raw: string): void {
     return;
   }
 
-  // Capture FULL principal variation (all moves in the PV line, not just the first move!)
   const m = raw.match(
     /depth (\d+)\s+.*multipv (\d+)\s+score (cp|mate) (-?\d+).*?\bpv\s+([a-h][1-8][a-h][1-8][qrbn]?(?:\s+[a-h][1-8][a-h][1-8][qrbn]?)*)/
   );
@@ -116,7 +116,7 @@ function runSearch(fen: string, goCmd: string, multiPv: number): Promise<EngineA
 
 export async function analyzePosition(
   fen: string,
-  movetimeMs = 950,
+  movetimeMs = 850,
   multiPv = 3
 ): Promise<EngineAnalysisResult> {
   await ensureStockfishReady();
@@ -124,6 +124,46 @@ export async function analyzePosition(
     send("setoption name UCI_LimitStrength value false");
     return runSearch(fen, `go movetime ${movetimeMs}`, multiPv);
   });
+}
+
+/**
+ * Null-Move Threat Probe: flips side-to-move in the FEN (when not in check)
+ * and runs a fast Stockfish search to prove what the opponent threatens if we pass.
+ */
+export async function analyzeNullMoveThreat(
+  fen: string,
+  movetimeMs = 240
+): Promise<NullMoveThreatResult | null> {
+  try {
+    const board = new Chess(fen);
+    if (board.isGameOver() || board.isCheck()) return null;
+
+    const parts = fen.split(" ");
+    parts[1] = parts[1] === "w" ? "b" : "w";
+    parts[3] = "-"; // clear en passant on null move
+    const flippedFen = parts.join(" ");
+
+    // Validate flipped FEN is legal (opponent king cannot already be in check)
+    const flipped = new Chess(flippedFen);
+    if (flipped.isGameOver()) return null;
+
+    await ensureStockfishReady();
+    const res = await enqueue(() => {
+      send("setoption name UCI_LimitStrength value false");
+      return runSearch(flippedFen, `go movetime ${movetimeMs}`, 1);
+    });
+
+    const top = res.pvs[0];
+    if (!top || !top.move || top.move === "(none)") return null;
+    return {
+      uci: top.move,
+      pv: top.pv,
+      cpOpp: top.cp,
+      mateOpp: top.mate,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export async function computeBotMove(fen: string, elo: number): Promise<string> {
