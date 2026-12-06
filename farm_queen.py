@@ -64,25 +64,31 @@ CSV_HEADERS = [
 
 
 def discover_queen_bridge() -> str | None:
-    """Read the latest active Queen bridge URL from the board's ntfy relay."""
+    """Read the latest live Queen bridge URL from the board's ntfy relay."""
     try:
         req = urllib.request.Request(
-            f"https://ntfy.sh/{RELAY_BRIDGE_TOPIC}/json?poll=1",
+            f"https://ntfy.sh/{RELAY_BRIDGE_TOPIC}/json?poll=1&since=all",
             headers={"User-Agent": "queen-farmer"},
         )
-        text = urllib.request.urlopen(req, timeout=10).read().decode()
-        latest = None
+        text = urllib.request.urlopen(req, timeout=15).read().decode()
+        urls: list[str] = []
         for line in text.splitlines():
             line = line.strip()
             if not line:
                 continue
             try:
                 msg = json.loads(line).get("message", "").strip()
-                if msg.startswith("https://"):
-                    latest = msg
+                if msg.startswith("https://") and msg not in urls:
+                    urls.append(msg)
             except Exception:
                 pass
-        return latest
+        for u in reversed(urls[-5:]):
+            try:
+                if urllib.request.urlopen(f"{u.rstrip('/')}/ping", timeout=5).status == 200:
+                    return u
+            except Exception:
+                continue
+        return None
     except Exception:
         return None
 
@@ -145,31 +151,30 @@ def pick_asymmetric_elos(min_elo: int, max_elo: int, min_gap: int) -> tuple[int,
 
 def choose_bot_move(engine: chess.engine.SimpleEngine, board: chess.Board, elo: int) -> chess.Move:
     """Play a realistic move calibrated to `elo` (1000–2500)."""
-    # Stockfish UCI_Elo floor is 1320; below 1320 use Skill Level + occasional human-like candidate jitter
     if elo >= 1320:
         engine.configure({"UCI_LimitStrength": True, "UCI_Elo": min(3190, elo)})
-        movetime = 0.08 if elo < 1600 else 0.14 if elo < 2100 else 0.22
+        movetime = 0.06 if elo < 1600 else 0.12 if elo < 2100 else 0.20
         res = engine.play(board, chess.engine.Limit(time=movetime))
         assert res.move is not None
         return res.move
 
+    # Stockfish UCI_Elo floor is 1320; for 1000–1319 combine Skill Level with shallow depth + wider candidate sampling
     engine.configure({"UCI_LimitStrength": False})
-    skill = max(0, min(10, round((elo - 800) / 520 * 10)))
+    skill = max(0, min(5, round((elo - 900) / 420 * 5)))
     try:
         engine.configure({"Skill Level": skill})
     except Exception:
         pass
-    # Slight realistic inaccuracy at 1000–1300 by occasionally picking PV #2/#3
-    infos = engine.analyse(board, chess.engine.Limit(time=0.07), multipv=3)
+    if random.random() < 0.65:
+        res = engine.play(board, chess.engine.Limit(depth=max(1, 1 + skill // 3)))
+        assert res.move is not None
+        return res.move
+    # Occasional human-like 1000-Elo inaccuracy from top-8 moves at depth 4
+    infos = engine.analyse(board, chess.engine.Limit(depth=4), multipv=8)
     candidates = [info["pv"][0] for info in infos if info.get("pv")]
-    if not candidates:
-        return random.choice(list(board.legal_moves))
-    roll = random.random()
-    if len(candidates) >= 3 and roll < 0.22:
-        return candidates[2]
-    if len(candidates) >= 2 and roll < 0.48:
-        return candidates[1]
-    return candidates[0]
+    if len(candidates) >= 4:
+        return random.choice(candidates[2:min(7, len(candidates))])
+    return random.choice(list(board.legal_moves))
 
 
 def analyze_full_strength(
