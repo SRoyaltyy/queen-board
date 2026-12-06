@@ -27,6 +27,7 @@ export function FarmPanel({
   queenOnline,
   config,
   onConfigChange,
+  onSummonGame,
   onStart,
   onStop,
   onClearRows,
@@ -43,6 +44,7 @@ export function FarmPanel({
   queenOnline: boolean;
   config: FarmConfig;
   onConfigChange: (next: FarmConfig) => void;
+  onSummonGame: (opts?: { whiteElo?: number; blackElo?: number; commentEveryMove?: boolean }) => void;
   onStart: () => void;
   onStop: () => void;
   onClearRows: () => void;
@@ -51,6 +53,10 @@ export function FarmPanel({
 }) {
   const [copied, setCopied] = useState(false);
   const [importMsg, setImportMsg] = useState<string | null>(null);
+  const [customMatchup, setCustomMatchup] = useState(false);
+  const [customWhiteElo, setCustomWhiteElo] = useState(2200);
+  const [customBlackElo, setCustomBlackElo] = useState(1400);
+  const [commentEveryMove, setCommentEveryMove] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const queenRows = rows.filter((r) => Boolean(r.queen_best_san));
@@ -88,30 +94,46 @@ export function FarmPanel({
   return (
     <section className="panel" aria-label="Queen Commentary Farmer">
       <div className="panel-header">
-        <h2 className="panel-title">Bot-vs-Bot Queen Farm</h2>
+        <h2 className="panel-title">Bot-vs-Bot &amp; Live Queen</h2>
         <span className={`engine-badge ${running ? "thinking" : queenOnline ? "ready" : ""}`}>
-          {running ? "Farming…" : queenOnline ? "Queen live" : "Queen offline"}
+          {running ? "Live match…" : queenOnline ? "Queen live" : "Queen offline"}
         </span>
       </div>
 
       <p className="field-hint" style={{ marginBottom: 10 }}>
-        Plays asymmetric Stockfish bots (random 1000–2500 Elo) live on the board while farming
-        Queen 4B commentary alongside Stockfish Top-3 lines. Click any farmed game below to replay
-        it in first-person with Queen&apos;s exact comments.
+        Summon a live asymmetric bot match on demand (Queen 4B comments live in the Coach panel) or
+        run continuous farming. Every game is saved below for full Chess.com-style replay (⏮ ◀ ▶ ⏭).
       </p>
 
-      {/* Start / Stop & Export buttons */}
-      <div style={{ display: "flex", gap: 6, marginBottom: 10, flexWrap: "wrap" }}>
+      {/* Primary actions: Summon 1 Live Game vs Continuous Farm */}
+      <div style={{ display: "flex", gap: 6, marginBottom: 8, flexWrap: "wrap" }}>
         {!running ? (
-          <button
-            id="start-farm-btn"
-            type="button"
-            className="btn btn-primary"
-            style={{ flex: 1 }}
-            onClick={onStart}
-          >
-            ▶ Start Continuous Farm
-          </button>
+          <>
+            <button
+              id="summon-bot-game-btn"
+              type="button"
+              className="btn btn-primary"
+              style={{ flex: 1 }}
+              onClick={() =>
+                onSummonGame({
+                  whiteElo: customMatchup ? customWhiteElo : undefined,
+                  blackElo: customMatchup ? customBlackElo : undefined,
+                  commentEveryMove,
+                })
+              }
+            >
+              ⚡ Summon Live Bot Game
+            </button>
+            <button
+              id="start-farm-btn"
+              type="button"
+              className="btn"
+              onClick={onStart}
+              title="Run continuous back-to-back asymmetric bot games"
+            >
+              ▶ Continuous Farm
+            </button>
+          </>
         ) : (
           <button
             id="stop-farm-btn"
@@ -120,9 +142,80 @@ export function FarmPanel({
             style={{ flex: 1, borderColor: "var(--semantic-red)", color: "var(--semantic-red)" }}
             onClick={onStop}
           >
-            ■ Stop Farming
+            ■ Stop &amp; Replay Game
           </button>
         )}
+      </div>
+
+      {/* Quick matchup options for on-demand summon */}
+      <div
+        style={{
+          display: "flex",
+          gap: 8,
+          alignItems: "center",
+          flexWrap: "wrap",
+          marginBottom: 8,
+          fontSize: "0.74rem",
+          color: "var(--text-secondary)",
+        }}
+      >
+        <label style={{ display: "inline-flex", alignItems: "center", gap: 5, cursor: "pointer" }}>
+          <input
+            type="checkbox"
+            checked={customMatchup}
+            disabled={running}
+            onChange={(e) => setCustomMatchup(e.target.checked)}
+          />
+          Custom Elos
+        </label>
+        {customMatchup && (
+          <>
+            <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+              W
+              <input
+                type="number"
+                className="input input-mono"
+                min={800}
+                max={2600}
+                step={50}
+                disabled={running}
+                value={customWhiteElo}
+                onChange={(e) => setCustomWhiteElo(parseInt(e.target.value, 10) || 2000)}
+                style={{ width: 68, padding: "2px 6px" }}
+              />
+            </label>
+            <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+              B
+              <input
+                type="number"
+                className="input input-mono"
+                min={800}
+                max={2600}
+                step={50}
+                disabled={running}
+                value={customBlackElo}
+                onChange={(e) => setCustomBlackElo(parseInt(e.target.value, 10) || 1400)}
+                style={{ width: 68, padding: "2px 6px" }}
+              />
+            </label>
+          </>
+        )}
+        <label
+          style={{ display: "inline-flex", alignItems: "center", gap: 5, cursor: "pointer" }}
+          title="Have Queen 4B comment on every move after ply 4 instead of only mistakes & sharp swings"
+        >
+          <input
+            type="checkbox"
+            checked={commentEveryMove}
+            disabled={running}
+            onChange={(e) => setCommentEveryMove(e.target.checked)}
+          />
+          Queen every move
+        </label>
+      </div>
+
+      {/* Export / Import row */}
+      <div style={{ display: "flex", gap: 6, marginBottom: 10, flexWrap: "wrap" }}>
         <button
           id="export-farm-csv-btn"
           type="button"

@@ -34,6 +34,18 @@ export function MovesList({
             {glyph}
           </span>
         )}
+        {m.hasQueen && (
+          <span
+            style={{
+              fontSize: "0.7rem",
+              color: m.ply === currentPly ? "inherit" : "var(--accent)",
+              marginLeft: 2,
+            }}
+            title="Has Queen 4B commentary"
+          >
+            ♛
+          </span>
+        )}
       </button>
     );
   };
