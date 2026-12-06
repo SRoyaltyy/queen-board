@@ -3,12 +3,19 @@ import { Chess, type Square } from "chess.js";
 import { ChessBoard, type BoardCell } from "./components/ChessBoard";
 import { CoachPanel } from "./components/CoachPanel";
 import { EvalBar } from "./components/EvalBar";
+import { FarmPanel, type FarmConfig } from "./components/FarmPanel";
 import { GameImport } from "./components/GameImport";
 import { Gate } from "./components/Gate";
 import { MovesList } from "./components/MovesList";
 import { MoveStrip, type MovePairRow } from "./components/MoveStrip";
 import { QueenPanel } from "./components/QueenPanel";
-import { buildLocalCoachReport, classifyMove } from "./lib/chessCoach";
+import { buildLocalCoachReport, classifyMove, formatEvalWhite } from "./lib/chessCoach";
+import {
+  formatPvAsSanLine,
+  pickAsymmetricElos,
+  sendRowToGoogleSheet,
+  type FarmRow,
+} from "./lib/farmLogger";
 import { DEMO_SCENARIOS } from "./lib/gameImport";
 import {
   LEGACY_MODAL_ENDPOINT,
@@ -137,9 +144,36 @@ export function App() {
   const [orientation, setOrientation] = useState<"white" | "black">("white");
   const [fenInput, setFenInput] = useState("");
   const [fenError, setFenError] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<"ai" | "moves" | "games" | "queen">("ai");
+  const [activeTab, setActiveTab] = useState<"ai" | "moves" | "games" | "farm" | "queen">("ai");
   const [hoverMoveUci, setHoverMoveUci] = useState<string | null>(null);
   const [hoverThreatUci, setHoverThreatUci] = useState<string | null>(null);
+
+  // Bot-vs-Bot Continuous Queen Farmer state
+  const [farmRunning, setFarmRunning] = useState(false);
+  const [farmStatus, setFarmStatus] = useState("Ready to farm asymmetric Bot-vs-Bot games");
+  const [farmMatch, setFarmMatch] = useState<{
+    gameId: string;
+    whiteElo: number;
+    blackElo: number;
+    ply: number;
+  } | null>(null);
+  const [farmGamesCompleted, setFarmGamesCompleted] = useState(0);
+  const [farmRows, setFarmRows] = useState<FarmRow[]>([]);
+  const [farmSyncedCount, setFarmSyncedCount] = useState(0);
+  const [farmConfig, setFarmConfig] = useState<FarmConfig>(() => ({
+    minElo: 1000,
+    maxElo: 2500,
+    minGap: 250,
+    onlyInteresting: true,
+    skipOpeningPlies: 4,
+    sheetWebhook: localStorage.getItem("queen-sheet-webhook") ?? "",
+  }));
+  const farmAbortRef = useRef<AbortController | null>(null);
+
+  const updateFarmConfig = useCallback((next: FarmConfig) => {
+    setFarmConfig(next);
+    localStorage.setItem("queen-sheet-webhook", next.sheetWebhook);
+  }, []);
 
   // Interactive PV / Refutation board preview state
   const [hoverPvStep, setHoverPvStep] = useState<PvStep | null>(null);
@@ -316,7 +350,7 @@ export function App() {
 
   // Core analysis effect: Stockfish MultiPV -> Null-Move Threat -> Causal 3-Section Coach -> Single Queen 4B Pass
   useEffect(() => {
-    if (engineBrokenRef.current) return;
+    if (engineBrokenRef.current || farmRunning) return;
     let cancelled = false;
     const queenAbort = new AbortController();
 
@@ -469,7 +503,232 @@ export function App() {
     capabilities?.hasCoach,
     queenLiveEnabled,
     browserApi,
+    farmRunning,
   ]);
+
+  const stopContinuousFarm = useCallback(() => {
+    farmAbortRef.current?.abort();
+    farmAbortRef.current = null;
+    setFarmRunning(false);
+    setFarmStatus("Farming stopped.");
+  }, []);
+
+  const startContinuousFarm = useCallback(async () => {
+    if (farmRunning) return;
+    scanAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    farmAbortRef.current = ctrl;
+    setFarmRunning(true);
+    setFarmStatus("Starting asymmetric Bot-vs-Bot farm…");
+
+    let gameNum = 0;
+    try {
+      while (!ctrl.signal.aborted) {
+        gameNum++;
+        const [whiteElo, blackElo] = pickAsymmetricElos(
+          farmConfig.minElo,
+          farmConfig.maxElo,
+          farmConfig.minGap
+        );
+        const gameId = `farm-${Date.now()}-${gameNum}`;
+        const g = new Chess();
+        const ucis: string[] = [];
+        const historyFens: string[] = [];
+
+        setPlyBadges(new Map());
+        setTimeline({
+          startFen: START_FEN,
+          ucis: [],
+          cursor: 0,
+          reviewLabel: `Farming: W ${whiteElo} vs B ${blackElo}`,
+          loadedGameId: null,
+        });
+
+        let prevRes = await analyzePosition(g.fen(), 220, 3);
+        if (ctrl.signal.aborted) break;
+
+        for (let ply = 1; ply <= 80; ply++) {
+          if (ctrl.signal.aborted || g.isGameOver()) break;
+          const prevFen = g.fen();
+          const mover = g.turn();
+          const moveNum = g.moveNumber();
+          const moverElo = mover === "w" ? whiteElo : blackElo;
+          setFarmMatch({ gameId, whiteElo, blackElo, ply });
+          setFarmStatus(`Game #${gameNum}: W ${whiteElo} vs B ${blackElo} · ply ${ply} thinking…`);
+
+          const botUci = await computeBotMove(prevFen, moverElo);
+          if (ctrl.signal.aborted || !botUci || botUci === "(none)" || botUci.length < 4) break;
+
+          const mv = g.move({
+            from: botUci.slice(0, 2) as Square,
+            to: botUci.slice(2, 4) as Square,
+            promotion: botUci.length > 4 ? botUci[4] : "q",
+          });
+          if (!mv) break;
+
+          historyFens.push(prevFen);
+          ucis.push(botUci);
+          const currFen = g.fen();
+
+          setTimeline({
+            startFen: START_FEN,
+            ucis: [...ucis],
+            cursor: ucis.length,
+            reviewLabel: `Farming: W ${whiteElo} vs B ${blackElo}`,
+            loadedGameId: null,
+          });
+
+          const currRes = await analyzePosition(currFen, 350, 3);
+          if (ctrl.signal.aborted) break;
+          setDepth(currRes.depth);
+          setPvs(currRes.pvs);
+
+          const prevEvalW = topEvalWhite(prevFen, prevRes).cp;
+          const currEvalObj = topEvalWhite(currFen, currRes);
+          setCpWhite(currEvalObj.cp);
+          setMateWhite(currEvalObj.mate);
+
+          const nullThreat = await analyzeNullMoveThreat(currFen, 160);
+          if (ctrl.signal.aborted) break;
+
+          const localRep = buildLocalCoachReport({
+            fen: currFen,
+            pvs: currRes.pvs,
+            prevFen,
+            lastMoveUci: botUci,
+            prevEvalCpWhite: prevEvalW,
+            currEvalCpWhite: currEvalObj.cp,
+            currMateWhite: currEvalObj.mate,
+            prevBestUci: prevRes.pvs[0]?.move ?? null,
+            secondBestMoverCp: prevRes.pvs[1]?.cp ?? null,
+            nullMoveThreat: nullThreat,
+          });
+          setCoachReport(localRep);
+
+          const cls = localRep.game_state.classification;
+          if (cls) {
+            setPlyBadges((prev) => {
+              const next = new Map(prev);
+              next.set(ply, { label: cls.label, tone: cls.tone });
+              return next;
+            });
+          }
+
+          const isInteresting =
+            !farmConfig.onlyInteresting ||
+            (cls && ["inaccuracy", "mistake", "blunder"].includes(cls.label)) ||
+            Math.abs(currEvalObj.cp ?? 0) >= 150;
+
+          let qBest = "";
+          let qEval = "";
+          let qCrit = "";
+          let qExpl = "";
+          let qLatency: number | "" = "";
+
+          if (capabilities?.ok && ply > farmConfig.skipOpeningPlies && isInteresting) {
+            setFarmStatus(`Game #${gameNum} ply ${ply} (${mv.san}) · Querying Queen 4B…`);
+            const t0 = Date.now();
+            const qRes = await queryQueenNative(endpointRef.current, currFen, {
+              history: historyFens.slice(-8),
+              maxTokens: 768,
+              timeoutMs: 75000,
+              signal: ctrl.signal,
+            });
+            if (ctrl.signal.aborted) break;
+            if (qRes.ok && qRes.parsed) {
+              qLatency = Date.now() - t0;
+              qBest = qRes.parsed.best_move_san ?? "";
+              qEval = qRes.parsed.evaluation ?? "";
+              qCrit = qRes.parsed.critical_line_san.join(" ");
+              qExpl = qRes.parsed.analysis_clean ?? "";
+
+              const mergedRep = buildLocalCoachReport({
+                fen: currFen,
+                pvs: currRes.pvs,
+                prevFen,
+                lastMoveUci: botUci,
+                prevEvalCpWhite: prevEvalW,
+                currEvalCpWhite: currEvalObj.cp,
+                currMateWhite: currEvalObj.mate,
+                prevBestUci: prevRes.pvs[0]?.move ?? null,
+                secondBestMoverCp: prevRes.pvs[1]?.cp ?? null,
+                nullMoveThreat: nullThreat,
+                queenParsed: qRes.parsed,
+              });
+              setCoachReport(mergedRep);
+            }
+          }
+
+          const sfBest = localRep.best_move?.san ?? "";
+          const row: FarmRow = {
+            timestamp: new Date().toISOString(),
+            game_id: gameId,
+            white_elo: whiteElo,
+            black_elo: blackElo,
+            elo_gap: Math.abs(whiteElo - blackElo),
+            ply,
+            move_num: moveNum,
+            side: mover === "w" ? "White" : "Black",
+            move_san: mv.san,
+            fen: currFen,
+            eval_white: formatEvalWhite(currEvalObj.cp, currEvalObj.mate),
+            classification: cls?.label ?? "good",
+            cp_loss: cls?.cp_loss ?? 0,
+            sf_best_san: sfBest,
+            sf_line_1: formatPvAsSanLine(currFen, currRes.pvs[0]),
+            sf_line_2: formatPvAsSanLine(currFen, currRes.pvs[1]),
+            sf_line_3: formatPvAsSanLine(currFen, currRes.pvs[2]),
+            threat: localRep.game_state.threat?.summary ?? "",
+            grounded_summary: `${localRep.game_state.headline} ${localRep.game_state.bullets.slice(0, 2).join(" ")}`,
+            queen_best_san: qBest,
+            queen_agrees_sf: qBest ? String(qBest === sfBest) : "",
+            queen_eval: qEval,
+            queen_critical_line: qCrit,
+            queen_explanation: qExpl,
+            queen_latency_ms: qLatency,
+          };
+
+          setFarmRows((prev) => [...prev.slice(-499), row]);
+
+          if (farmConfig.sheetWebhook.trim()) {
+            const syncRes = await sendRowToGoogleSheet(farmConfig.sheetWebhook, row);
+            if (syncRes.ok) setFarmSyncedCount((c) => c + 1);
+          }
+
+          prevRes = currRes;
+        }
+
+        if (!ctrl.signal.aborted) {
+          setFarmGamesCompleted((c) => c + 1);
+          await new Promise((r) => setTimeout(r, 600));
+        }
+      }
+    } finally {
+      setFarmRunning(false);
+    }
+  }, [farmRunning, farmConfig, capabilities?.ok]);
+
+  const handleInspectFarmFen = useCallback(
+    (fen: string) => {
+      if (farmRunning) stopContinuousFarm();
+      try {
+        const check = new Chess(fen);
+        setSelected(null);
+        setPlyBadges(new Map());
+        setTimeline({
+          startFen: check.fen(),
+          ucis: [],
+          cursor: 0,
+          reviewLabel: "Inspected Farm Position",
+          loadedGameId: null,
+        });
+        setActiveTab("ai");
+      } catch {
+        // ignore
+      }
+    },
+    [farmRunning, stopContinuousFarm]
+  );
 
   // Fast Full-Game Turning-Point Scan (130ms/ply Stockfish scan for mistakes/blunders!)
   const handleScanTurningPoints = useCallback(async () => {
@@ -1025,6 +1284,7 @@ export function App() {
                     { id: "ai", label: "Coach" },
                     { id: "moves", label: "Moves" },
                     { id: "games", label: "Games" },
+                    { id: "farm", label: "Farm" },
                     { id: "queen", label: "Queen" },
                   ] as const
                 ).map((t) => (
@@ -1082,6 +1342,28 @@ export function App() {
 
               {activeTab === "games" && (
                 <GameImport onLoad={handleLoadGame} loadedId={timeline.loadedGameId} />
+              )}
+
+              {activeTab === "farm" && (
+                <FarmPanel
+                  running={farmRunning}
+                  statusText={farmStatus}
+                  currentMatch={farmMatch}
+                  gamesCompleted={farmGamesCompleted}
+                  rows={farmRows}
+                  syncedCount={farmSyncedCount}
+                  queenOnline={Boolean(capabilities?.ok)}
+                  config={farmConfig}
+                  onConfigChange={updateFarmConfig}
+                  onStart={startContinuousFarm}
+                  onStop={stopContinuousFarm}
+                  onClearRows={() => {
+                    setFarmRows([]);
+                    setFarmSyncedCount(0);
+                    setFarmGamesCompleted(0);
+                  }}
+                  onInspectFen={handleInspectFarmFen}
+                />
               )}
 
               {activeTab === "queen" && (

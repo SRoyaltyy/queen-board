@@ -9,20 +9,27 @@ export function GameImport({
   onLoad: (game: ImportedGame) => void;
   loadedId: string | null;
 }) {
-  const [lichessUser, setLichessUser] = useState("");
-  const [chessComUser, setChessComUser] = useState("");
+  const [lichessUser, setLichessUser] = useState(
+    () => localStorage.getItem("queen-lichess-user") ?? "SRoyalty"
+  );
+  const [chessComUser, setChessComUser] = useState(
+    () => localStorage.getItem("queen-chesscom-user") ?? "SRoyalty"
+  );
   const [games, setGames] = useState<ImportedGame[]>([]);
   const [loading, setLoading] = useState<"lichess" | "chesscom" | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const search = async (source: "lichess" | "chesscom") => {
+  const search = async (source: "lichess" | "chesscom", overrideUser?: string) => {
+    const targetUser = overrideUser ?? (source === "lichess" ? lichessUser : chessComUser);
     setLoading(source);
     setError(null);
     try {
+      if (source === "lichess") localStorage.setItem("queen-lichess-user", targetUser.trim());
+      else localStorage.setItem("queen-chesscom-user", targetUser.trim());
       const list =
         source === "lichess"
-          ? await fetchLichessGames(lichessUser)
-          : await fetchChessComGames(chessComUser);
+          ? await fetchLichessGames(targetUser)
+          : await fetchChessComGames(targetUser);
       setGames(list);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to fetch games");
@@ -60,6 +67,7 @@ export function GameImport({
         <span className="field-label">Import from Lichess or Chess.com</span>
         <div className="fen-row">
           <input
+            id="lichess-user-input"
             type="text"
             className="input"
             placeholder="Lichess username"
@@ -68,6 +76,7 @@ export function GameImport({
             onKeyDown={(e) => e.key === "Enter" && lichessUser.trim() && search("lichess")}
           />
           <button
+            id="lichess-find-btn"
             type="button"
             className="btn btn-sm"
             disabled={loading !== null || !lichessUser.trim()}
@@ -79,6 +88,7 @@ export function GameImport({
 
         <div className="fen-row" style={{ marginTop: 6 }}>
           <input
+            id="chesscom-user-input"
             type="text"
             className="input"
             placeholder="Chess.com username"
@@ -87,6 +97,7 @@ export function GameImport({
             onKeyDown={(e) => e.key === "Enter" && chessComUser.trim() && search("chesscom")}
           />
           <button
+            id="chesscom-find-btn"
             type="button"
             className="btn btn-sm"
             disabled={loading !== null || !chessComUser.trim()}
@@ -116,8 +127,8 @@ export function GameImport({
       )}
 
       <p className="field-hint" style={{ marginTop: 10 }}>
-        Use ◀ ▶ above the board to step through imported games. Every position gets instant
-        3-section coaching plus native Queen 4B GM analysis.
+        Load any game and click <strong>Scan turning points</strong> above the board to jump
+        straight to the decisive mistakes and blunders.
       </p>
     </section>
   );
